@@ -1,0 +1,97 @@
+# DawaLens — Phase progress
+
+## What has been done so far
+
+### Phase 1 + 1.5 + 1.6: core matcher + database builder (`crates/`)
+- Cargo workspace at repo root (`resolver = "2"`) with `crates/core-matcher`, `crates/db-builder`, and `src-tauri`.
+- `core-matcher`: `StripExtraction`, `ScanResult`, `ResolutionStatus`, `GenericMatch`, `Medicine`; canonical salt normalizer (noise-token stripping, salt aliasing, strength normalization, sorted multi-salt keys, strict `release_type` separation); deterministic resolver.
+- SQLite schema + **FTS5 trigram** `brands_fts` (external content, `detail='none'`); weighted scoring (0.55 brand + 0.35 salt + 0.10 strength/release); LASA safety gates (`RetakeRequired`, `FlipStripRequired`, short-only-fragment guardrail); back-side-only fallback; strict salt+release Janaushadhi join (`SR` never matches `IR`).
+- `db-builder` CLI ingests brand CSV + Janaushadhi CSV → `data/medicines.db` (50 brands + 42 generics); `data/sample_50_indian_medicines.csv`, `data/sample_janaushadhi.csv`.
+- `cargo test --workspace` passes; 250k-row `#[ignore]` benchmark exists.
+
+### Phase 2 + 2B: Gemini 3.5 Flash-Lite + OpenCode Zen vision
+- `image_prep`: JPEG/PNG decode, longest edge → 1400px, JPEG q85, base64 + `data_url()`.
+- `providers`: `VisionProvider` trait, `ProviderKind`, `ModelTarget`, serializable `RouterConfig`, `gemini_first`, `opencode_first`, `from_env`, shared medical prompt, `RateLimited`, `AuthFailed`, `NoProviderConfigured`, `ProviderExhausted`.
+- Gemini provider: `gemini-3.5-flash-lite`, `x-goog-api-key`, `thinkingLevel LOW/MINIMAL`, `MEDIA_RESOLUTION_HIGH`, JSON `responseSchema`, no forbidden fields.
+- OpenCode Zen provider: `https://opencode.ai/zen/v1`, `Authorization: Bearer`, `deepseek-v4.1-flash-free` → `hy4-flash-free` → `nemotron-3.5-super-vl-free` → `mimo-v2.6-flash-free`, `response_format: json_object`, defensive JSON parse, `image_url` high detail; text-only/alpha models excluded.
+- `ProviderRouter` failover across `429`/`404`/`5xx`/network/parse, skips missing keys.
+- `analyze_strip_photos(...)`; translation only on verified SQLite `plain_category` + `common_use_en`; skip translation when `target_lang == "en"`.
+- `ScanResult` adds `provider_used`, `model_used`, `fallback_attempts`, `explanation_localized`.
+
+### Phase 3: Tauri v2 mobile host (`src-tauri/`)
+- Tauri v2 (`dawalens`, lib `dawalens_lib`, `mobile_entry_point`), `com.dawalens.stripreader`.
+- `AppState { Mutex<Connection>, reqwest::Client, db_path }`.
+- `db_bootstrap`: seeds the bundled DB into `app_data_dir`, version-gated replace via temp-file rename, `db_version.txt`; unit tests for fresh copy / upgrade / no-op.
+- IPC: `analyze_strip`, `search_medicine_manual`, `get_db_stats`, `save_settings`, `load_settings`; heavy work off UI thread (`spawn_blocking` + async handle); base64 decode; API key from `tauri-plugin-store` with `GEMINI_API_KEY` dev fallback.
+- Plugins: `tauri-plugin-store`, `tauri-plugin-haptics` driven from the webview via `@tauri-apps/api` `invoke` (`plugin:haptics|vibrate`).
+- Camera is **not** a Rust plugin (see "Camera capture" below).
+- `tauri.conf.json`: identifier `com.dawalens.stripreader`, `icons/icon.ico`, portrait. `bundle.resources` removed — the seed DB is embedded with `include_bytes!`.
+- `src-tauri/mobile-permissions/` keeps the manifest template (CAMERA, VIBRATE, optional autofocus/flash, portrait); merged into the generated AndroidManifest.
+- `cargo test --workspace` passes; no OpenSSL.
+
+### Phase 4: elderly-first UI (`src/`)
+- **IPC layer** (mandated Step 0): `src/types/ipc.ts` mirrors the Rust Serde shapes exactly — snake_case fields, externally tagged `ResolutionStatus` (`{ "Verified": … }`), and `MedicineSummary` (6 fields) for `search_medicine_manual`, which is *not* `Medicine`.
+- `src/lib/tauriApi.ts`: typed wrappers (`analyzeStrip`, `searchMedicine`, `getDbStats`, `loadSettings`, `saveSettings`, `haptic`), browser-safe fallbacks via `isTauri()`, `classifyScanError` mapping `DawaError` text to `auth | model | rate | offline | unknown`, `providerNeedsKey` for the gear's amber dot, and the model-preset lists.
+- `tsconfig.json` (strict, `noUnusedLocals`) so `npx tsc --noEmit` runs; `npm run build` is still plain `vite build`.
+- `src/App.tsx` + `src/styles.css`: 19px base type, 26px+ banner, 52–76px tap targets, `env(safe-area-inset-*)` padding, max 460px column.
+- Screens: camera Home (language pill, gear + amber `dot` when the active provider has no key, 16:9 framing guide, 76px capture, gallery + offline search), scanning overlay with Cancel, Verified Result, safety Gate, Offline Search, Settings bottom sheet.
+- Result screen: colour-coded category banner (sugar / bp / acidity / pain / infection tones), **Read Aloud** via `speechSynthesis` with BCP-47 locales plus an inline "no voice installed" fallback, brand card or *Identified by salt — brand cut off* badge, release-type pill (SR/ER/XR/CR/DT/MD), localized use, Janaushadhi card with MRP vs MRP and `Save ₹X per strip — N% cheaper`, persistent safety footer, sticky *Scan Another Strip*.
+- Gate screen covers `FlipStripRequired` (photo thumbnail + candidates + *Take Back-Side Photo*, which re-invokes `analyze_strip` with `[front, back]`), `RetakeRequired` (Rust tip + retake), and provider errors with actionable buttons: auth → Open Settings, rate → Retry / Switch Provider, offline → Offline Search, model → Open Settings.
+- Settings bottom sheet: Gemini | OpenCode segmented switcher, per-provider API key (masked + Show), per-provider model chips **and** free-text model ID, collapsible OpenCode Base URL, Save, offline DB counts + search launch.
+- Haptics: light on shutter, 60ms verified, 220ms flip/retake/error, all wrapped so desktop/browser never crashes.
+
+#### Backend additions for the sheet (additive only)
+- `UserSettings` gained `opencode_api_key`, `opencode_base_url`, `gemini_model`, `opencode_model`, `active_provider`; `save_settings` accepts all of them and `load_settings` returns them.
+- `commands::router_config` applies stored values over `from_env`, picks `gemini_first`/`opencode_first` from `active_provider`, and prepends a custom model as a `ModelTarget`. Core matching logic untouched.
+- `ModelTarget` re-exported from `core-matcher`.
+- No `test_provider_connection` command exists, so the Test Connection UI is omitted rather than faked.
+
+#### Verified at 390×844 (browser preview)
+- Home, Offline Search, and both Settings tabs (Gemini and OpenCode incl. the Advanced Base URL disclosure) render correctly; viewport measures a true 390 CSS px.
+- Verified Result and Gate screens are **not** visually verified — they need a real scan through the Tauri IPC, which the browser preview does not provide.
+
+### Camera capture — system camera, not the third-party plugin
+`tauri-plugin-camera` was removed (Cargo dep, `lib.rs` init, and `capabilities/mobile.json`). Reasons:
+
+- Its `CameraActivity` builds buttons in **raw pixels** (`FrameLayout.LayoutParams(140, 140)`, `marginStart = 48`) anchored with `Gravity.BOTTOM` while hiding the system bars. On the test phone (1080×2340, 450 dpi) the shutter row sat under the gesture area and the post-capture "OK" fell off-screen — exactly the reported bug.
+- It pulled `androidx.camera:camera-core:1.2.2`, which ships `libimage_processing_util_jni.so` with **4 KB** LOAD alignment (`0x1000`), i.e. genuinely not 16 KB compatible. Bumping that would have meant vendoring the plugin's Gradle files.
+
+Replacement: a hidden `<input type="file" accept="image/*" capture="environment">` in `App.tsx`. wry's `RustWebChromeClient.onShowFileChooser` handles `isCaptureEnabled` + `image/*` by launching the system camera (requesting `CAMERA` at runtime). The system camera app owns capture and confirm UI, so it always respects insets and the gesture bar. The chosen file is base64-encoded in the webview (`fileToBase64`, chunked) and posted straight to `analyze_strip`.
+
+## Android build + install (verified)
+
+- Phone `RZCY91DT9QF` (SM-M366B): physical 1080×2340, density 450, **override density 420**. Layout is all CSS px, so the UI is density-independent; the removed native camera was the only pixel-positioned UI.
+- Release build: `npx tauri android build --apk --target aarch64` → `src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk` (**20 MB**, was 1.1 GB for the universal debug build).
+- Signing: `gen/android/app/build.gradle.kts` has a `localRelease` signing config pointing at `~/.android/debug.keystore`, wired into the release build type, so no extra secrets are needed for local test installs. Replace with a real keystore before distributing.
+- Manifest verified: `android:debuggable` **absent** (non-debuggable) and `extractNativeLibs=false`.
+- 16 KB page size: only `lib/arm64-v8a/libdawalens_lib.so` is packaged; `llvm-readelf -l` shows all LOAD segments at align `0x4000`; `zipalign -c -P 16 -v 4` reports `OK` (offset 704512). The "not 16 KB-compatible" dialog should no longer appear, and the non-debuggable note no longer applies.
+- Installed with `adb install -r`; launches cold and stays up (PID alive, no `FATAL`/`AndroidRuntime`/Rust panic); `CAMERA` + `VIBRATE` granted; seeded DB present at `/data/user/0/com.dawalens.stripreader/medicines.db`.
+- `cargo test -p dawalens` passes (5 tests).
+
+## Resolved earlier: Vite EBUSY crash
+
+`server.watch.ignored` (`**/node_modules/**`, `**/target/**`, `**/src-tauri/gen/**`, `**/jniLibs/**`) in `vite.config.ts` fixed the watch race on the copied `.so`.
+
+## Resolved earlier: setup hook panic on Android
+
+Symptom: `SIGABRT` ~3s after launch, `RustStdoutStderr`: `Failed to setup app: error encountered during setup hook: No such file or directory (os error 2)`.
+
+Cause: `BaseDirectory::Resource` is not a readable filesystem path on Android (resources live inside the APK as `assets/resources/...`).
+
+Fix: seed DB embedded via `include_bytes!`/`include_str!` and written out by `bootstrap_from_bytes`.
+
+## Blocked: LAN dev server for `tauri android dev`
+
+On this machine any listener that asks for `0.0.0.0` binds `127.0.0.1` only — reproduced with Vite (`--host 0.0.0.0`) and a plain Node `http.listen(1422, "0.0.0.0")`. The CLI therefore stalls at `Waiting for your frontend dev server to start on http://192.168.1.19:1420/`. Environmental, not a DawaLens bug.
+
+Use the APK flow above for on-device runs. `adb reverse tcp:1420 tcp:1420` is the untried option for restoring hot reload.
+
+## Known open items
+- Camera → scan → result has not been exercised end-to-end on the phone yet (needs a real strip; the free OpenCode fallback is the zero-key path). The new `save_settings` shape means the installed APK must be rebuilt before provider switching works on device.
+- No live viewfinder/torch: both require `tauri-plugin-camera`, removed for the broken native UI and the 4 KB-aligned `.so`. Capture uses the system camera via file input.
+- Haptics and settings persistence not yet confirmed by hand on the device.
+- Release APK is signed with the Android debug keystore — swap in a real keystore before any distribution.
+- `gen/android` is generated and gitignored: the `localRelease` signing config there is lost if `tauri android init` is re-run.
+- All Android Gradle build-tools present; JDK 25 works, switch to 17 only if Gradle complains.
+- `npm install-scripts` blocks `esbuild` postinstall; builds still work.
+- Everything from Phase 3 and Phase 4 is still uncommitted (last commit: `d0023fe`).

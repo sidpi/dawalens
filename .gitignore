@@ -1,2 +1,6 @@
 /target/
 *.db
+!src-tauri/resources/medicines.db
+node_modules/
+dist/
+src-tauri/gen/

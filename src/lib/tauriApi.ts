@@ -1,0 +1,131 @@
+/** Thin typed wrapper over the Tauri IPC commands registered in `lib.rs`. */
+import { invoke } from "@tauri-apps/api/core";
+
+import type {
+  DbStats,
+  MedicineSummary,
+  SaveSettingsInput,
+  ScanErrorKind,
+  ScanResult,
+  UserSettings,
+} from "../types/ipc";
+
+export const OPENCODE_DEFAULT_BASE_URL = "https://opencode.ai/zen/v1";
+
+export const GEMINI_MODEL_PRESETS = ["gemini-3.5-flash-lite"];
+
+export const OPENCODE_MODEL_PRESETS = [
+  "deepseek-v4.1-flash-free",
+  "hy4-flash-free",
+  "nemotron-3.5-super-vl-free",
+  "mimo-v2.6-flash-free",
+];
+
+/** True inside the Tauri webview; false for `vite preview` / a plain browser. */
+export function isTauri(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export const DEFAULT_SETTINGS: UserSettings = {
+  gemini_api_key: null,
+  opencode_api_key: null,
+  opencode_base_url: null,
+  gemini_model: null,
+  opencode_model: null,
+  active_provider: "gemini",
+  target_lang: "hi",
+  font_scale: 1,
+};
+
+export async function analyzeStrip(
+  imagesBase64: string[],
+  targetLang: string
+): Promise<ScanResult> {
+  if (!isTauri()) {
+    throw new Error("Scanning needs the phone app. Use offline search to look up a name.");
+  }
+  return invoke<ScanResult>("analyze_strip", {
+    imagesBase64,
+    targetLang,
+  });
+}
+
+export async function searchMedicine(query: string): Promise<MedicineSummary[]> {
+  if (!isTauri()) return [];
+  return invoke<MedicineSummary[]>("search_medicine_manual", { query });
+}
+
+export async function getDbStats(): Promise<DbStats | null> {
+  if (!isTauri()) return null;
+  try {
+    return await invoke<DbStats>("get_db_stats");
+  } catch {
+    return null;
+  }
+}
+
+export async function loadSettings(): Promise<UserSettings> {
+  if (!isTauri()) return DEFAULT_SETTINGS;
+  try {
+    return await invoke<UserSettings>("load_settings");
+  } catch {
+    return DEFAULT_SETTINGS;
+  }
+}
+
+export async function saveSettings(input: SaveSettingsInput): Promise<void> {
+  await invoke("save_settings", {
+    apiKey: input.apiKey,
+    opencodeApiKey: input.opencodeApiKey,
+    opencodeBaseUrl: input.opencodeBaseUrl,
+    geminiModel: input.geminiModel,
+    opencodeModel: input.opencodeModel,
+    activeProvider: input.activeProvider,
+    targetLang: input.targetLang,
+  });
+}
+
+/**
+ * Haptics are a nicety: every failure (desktop, no motor, missing plugin) is
+ * swallowed so a scan never breaks because of feedback vibrators.
+ */
+export async function haptic(kind: "light" | "success" | "warning"): Promise<void> {
+  if (!isTauri()) return;
+  const duration = kind === "success" ? 60 : kind === "light" ? 20 : 220;
+  try {
+    await invoke("plugin:haptics|vibrate", { duration });
+  } catch {
+    /* ignore */
+  }
+}
+
+/** Maps `DawaError` text from the Rust pipeline onto an actionable UI state. */
+export function classifyScanError(message: string): ScanErrorKind {
+  const text = message.toLowerCase();
+  if (text.includes("no vision provider configured") || text.includes("missing api key")) {
+    return "auth";
+  }
+  if (text.includes("rejected credentials") || text.includes("401") || text.includes("403")) {
+    return "auth";
+  }
+  if (text.includes("rate limited") || text.includes("429")) return "rate";
+  if (
+    text.includes("network error") ||
+    text.includes("error sending request") ||
+    text.includes("dns") ||
+    text.includes("connection")
+  ) {
+    return "offline";
+  }
+  if (text.includes("parse error") || text.includes("cannot read") || text.includes("exhausted")) {
+    return "model";
+  }
+  return "unknown";
+}
+
+/** Provider has no usable key stored; the gear shows its amber dot. */
+export function providerNeedsKey(settings: UserSettings): boolean {
+  return settings.active_provider === "opencode_zen"
+    ? !settings.opencode_api_key
+    : !settings.gemini_api_key;
+}

@@ -7,7 +7,8 @@ pub mod resolver;
 
 pub use models::{GenericMatch, Medicine, ResolutionStatus, ScanResult, StripExtraction};
 pub use providers::{
-    LocalizedSummary, ProviderError, ProviderKind, ProviderRouter, RouterConfig, VisionProvider,
+    LocalizedSummary, ModelTarget, ProviderError, ProviderKind, ProviderRouter, RouterConfig,
+    VisionProvider,
 };
 
 #[derive(Debug, thiserror::Error)]

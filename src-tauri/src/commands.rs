@@ -1,0 +1,265 @@
+//! Tauri IPC commands. Heavy work runs off the UI thread.
+
+use base64::Engine;
+use core_matcher::{
+    ModelTarget, ProviderKind, ProviderRouter, RouterConfig, ScanResult,
+};
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tauri::{AppHandle, State};
+use tauri_plugin_store::StoreExt;
+
+use crate::AppState;
+
+const STORE_PATH: &str = "settings.json";
+
+#[derive(Debug, Serialize)]
+pub struct MedicineSummary {
+    pub brand_name: String,
+    pub manufacturer: String,
+    pub price_inr: f64,
+    pub pack_size: String,
+    pub plain_category: String,
+    pub common_use_en: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DbStats {
+    pub brands: i64,
+    pub generics: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct UserSettings {
+    pub gemini_api_key: Option<String>,
+    pub opencode_api_key: Option<String>,
+    pub opencode_base_url: Option<String>,
+    pub gemini_model: Option<String>,
+    pub opencode_model: Option<String>,
+    /// "gemini" or "opencode_zen"; controls which provider is tried first.
+    pub active_provider: String,
+    pub target_lang: String,
+    pub font_scale: f64,
+}
+
+fn setting_string(store: &tauri_plugin_store::Store<tauri::Wry>, key: &str) -> Option<String> {
+    store
+        .get(key)
+        .and_then(|value| value.as_str().map(str::to_string))
+        .filter(|value| !value.is_empty())
+}
+
+/// Stored settings override the environment; the active provider decides which
+/// models are tried first. Matching logic itself is untouched.
+fn router_config(store: &tauri_plugin_store::Store<tauri::Wry>) -> RouterConfig {
+    let env_key = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+    };
+    let gemini_key = setting_string(store, "gemini_api_key").or_else(|| env_key("GEMINI_API_KEY"));
+    let opencode_key =
+        setting_string(store, "opencode_api_key").or_else(|| env_key("OPENCODE_API_KEY"));
+
+    let active = setting_string(store, "active_provider").unwrap_or_else(|| "gemini".to_string());
+    let mut config = if active == "opencode_zen" {
+        RouterConfig::opencode_first(opencode_key, gemini_key)
+    } else {
+        RouterConfig::gemini_first(gemini_key, opencode_key)
+    };
+
+    if let Some(url) = setting_string(store, "opencode_base_url") {
+        config.opencode_base_url = url;
+    }
+
+    let (provider, model_key) = if active == "opencode_zen" {
+        (ProviderKind::OpenCodeZen, "opencode_model")
+    } else {
+        (ProviderKind::Gemini, "gemini_model")
+    };
+    if let Some(model) = setting_string(store, model_key) {
+        config.route_order.retain(|target| target.provider != provider);
+        config
+            .route_order
+            .insert(0, ModelTarget::new(provider, model));
+    }
+
+    config
+}
+
+#[tauri::command]
+pub async fn analyze_strip(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    images_base64: Vec<String>,
+    target_lang: String,
+) -> Result<ScanResult, String> {
+    let store = app.store(STORE_PATH).map_err(|error| error.to_string())?;
+    let router = ProviderRouter::new(router_config(&store));
+
+    let decoded = tauri::async_runtime::spawn_blocking(move || {
+        images_base64
+            .iter()
+            .map(|value| base64::engine::general_purpose::STANDARD.decode(value))
+            .collect::<Result<Vec<_>, _>>()
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
+
+    // Open the bootstrapped DB off-thread; the Mutex is not held across await.
+    let db_path = state.db_path.clone();
+    let conn = tauri::async_runtime::spawn_blocking(move || rusqlite::Connection::open(db_path))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+
+    // The pipeline's `&Connection` is not Send, so run it to completion on a
+    // blocking thread with the async runtime handle (no UI-thread stall).
+    let handle = tauri::async_runtime::handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        handle.block_on(core_matcher::pipeline::analyze_strip_photos(
+            &conn,
+            &router,
+            decoded,
+            &target_lang,
+        ))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn search_medicine_manual(
+    state: State<'_, AppState>,
+    query: String,
+) -> Result<Vec<MedicineSummary>, String> {
+    let conn = state.db.lock().map_err(|error| error.to_string())?;
+    let fragment = query.trim().replace('"', "\"\"");
+    let columns = "brand_name, manufacturer, price_inr, pack_size, plain_category, common_use_en";
+
+    let mut results = Vec::new();
+    if fragment.chars().count() >= 3 {
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT b.{columns} FROM brands_fts f JOIN brands b ON b.id = f.rowid
+                 WHERE brands_fts MATCH ?1 ORDER BY bm25(brands_fts) LIMIT 20"
+            ))
+            .map_err(|error| error.to_string())?;
+        let phrase = format!("\"{}\"", fragment);
+        let rows = stmt
+            .query_map(params![phrase], |row| {
+                Ok(MedicineSummary {
+                    brand_name: row.get(0)?,
+                    manufacturer: row.get(1)?,
+                    price_inr: row.get(2)?,
+                    pack_size: row.get(3)?,
+                    plain_category: row.get(4)?,
+                    common_use_en: row.get(5)?,
+                })
+            })
+            .map_err(|error| error.to_string())?;
+        for row in rows {
+            results.push(row.map_err(|error| error.to_string())?);
+        }
+    } else if !fragment.is_empty() {
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {columns} FROM brands WHERE brand_name_norm LIKE ?1 LIMIT 20"
+            ))
+            .map_err(|error| error.to_string())?;
+        let rows = stmt
+            .query_map(params![format!("%{}%", fragment)], |row| {
+                Ok(MedicineSummary {
+                    brand_name: row.get(0)?,
+                    manufacturer: row.get(1)?,
+                    price_inr: row.get(2)?,
+                    pack_size: row.get(3)?,
+                    plain_category: row.get(4)?,
+                    common_use_en: row.get(5)?,
+                })
+            })
+            .map_err(|error| error.to_string())?;
+        for row in rows {
+            results.push(row.map_err(|error| error.to_string())?);
+        }
+    }
+    Ok(results)
+}
+
+#[tauri::command]
+pub fn get_db_stats(state: State<'_, AppState>) -> Result<DbStats, String> {
+    let conn = state.db.lock().map_err(|error| error.to_string())?;
+    let brands = conn
+        .query_row("SELECT COUNT(*) FROM brands", [], |row| row.get(0))
+        .map_err(|error| error.to_string())?;
+    let generics = conn
+        .query_row("SELECT COUNT(*) FROM janaushadhi_generics", [], |row| row.get(0))
+        .map_err(|error| error.to_string())?;
+    Ok(DbStats { brands, generics })
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn save_settings(
+    app: AppHandle,
+    api_key: Option<String>,
+    opencode_api_key: Option<String>,
+    opencode_base_url: Option<String>,
+    gemini_model: Option<String>,
+    opencode_model: Option<String>,
+    active_provider: Option<String>,
+    target_lang: String,
+) -> Result<(), String> {
+    let store = app.store(STORE_PATH).map_err(|error| error.to_string())?;
+    let optional = |key: &str, value: Option<String>| {
+        store.set(
+            key,
+            match value.map(|text| text.trim().to_string()) {
+                Some(text) if !text.is_empty() => json!(text),
+                _ => serde_json::Value::Null,
+            },
+        );
+    };
+    optional("gemini_api_key", api_key);
+    optional("opencode_api_key", opencode_api_key);
+    optional("opencode_base_url", opencode_base_url);
+    optional("gemini_model", gemini_model);
+    optional("opencode_model", opencode_model);
+    store.set(
+        "active_provider",
+        json!(active_provider.unwrap_or_else(|| "gemini".to_string())),
+    );
+    store.set("target_lang", json!(target_lang));
+    if store.get("font_scale").is_none() {
+        store.set("font_scale", json!(1.0_f64));
+    }
+    store.save().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn load_settings(app: AppHandle) -> Result<UserSettings, String> {
+    let store = app.store(STORE_PATH).map_err(|error| error.to_string())?;
+    let target_lang = setting_string(&store, "target_lang").unwrap_or_else(|| "hi".to_string());
+    let font_scale = store
+        .get("font_scale")
+        .and_then(|value| value.as_f64())
+        .unwrap_or(1.0);
+    Ok(UserSettings {
+        gemini_api_key: setting_string(&store, "gemini_api_key").or_else(|| {
+            std::env::var("GEMINI_API_KEY")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        }),
+        opencode_api_key: setting_string(&store, "opencode_api_key"),
+        opencode_base_url: setting_string(&store, "opencode_base_url"),
+        gemini_model: setting_string(&store, "gemini_model"),
+        opencode_model: setting_string(&store, "opencode_model"),
+        active_provider: setting_string(&store, "active_provider")
+            .unwrap_or_else(|| "gemini".to_string()),
+        target_lang,
+        font_scale,
+    })
+}

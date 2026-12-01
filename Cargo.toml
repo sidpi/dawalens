@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core-matcher", "crates/db-builder"]
+members = ["crates/core-matcher", "crates/db-builder", "src-tauri"]
 
 [workspace.package]
 version = "0.1.0"

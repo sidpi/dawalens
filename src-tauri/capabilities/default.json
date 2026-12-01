@@ -1,0 +1,16 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Core, haptics and local settings store on every target.",
+  "platforms": ["windows", "linux", "macOS", "android", "iOS"],
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "haptics:allow-vibrate",
+    "haptics:allow-notification-feedback",
+    "store:allow-load",
+    "store:allow-get",
+    "store:allow-set",
+    "store:allow-save"
+  ]
+}

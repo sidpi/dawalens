@@ -1,0 +1,882 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+
+import {
+  GEMINI_MODEL_PRESETS,
+  OPENCODE_DEFAULT_BASE_URL,
+  OPENCODE_MODEL_PRESETS,
+  analyzeStrip,
+  classifyScanError,
+  DEFAULT_SETTINGS,
+  getDbStats,
+  haptic,
+  isTauri,
+  loadSettings,
+  providerNeedsKey,
+  saveSettings,
+  searchMedicine,
+} from "./lib/tauriApi";
+import type {
+  DbStats,
+  Medicine,
+  MedicineSummary,
+  ProviderId,
+  ScanErrorKind,
+  ScanResult,
+  UserSettings,
+} from "./types/ipc";
+
+/* ------------------------------------------------------------- constants */
+
+type Language = { code: string; label: string; locale: string };
+
+const LANGUAGES: Language[] = [
+  { code: "hi", label: "हिन्दी", locale: "hi-IN" },
+  { code: "en", label: "English", locale: "en-IN" },
+  { code: "ta", label: "தமிழ்", locale: "ta-IN" },
+  { code: "te", label: "తెలుగు", locale: "te-IN" },
+  { code: "mr", label: "मराठी", locale: "mr-IN" },
+  { code: "bn", label: "বাংলা", locale: "bn-IN" },
+  { code: "kn", label: "ಕನ್ನಡ", locale: "kn-IN" },
+];
+
+const SAFETY_LINE =
+  "Always confirm with your doctor or pharmacist before taking or switching medicines.";
+
+const RELEASE_HINTS: Record<string, string> = {
+  SR: "Sustained Release (SR) — do not crush or swap with regular tablets",
+  ER: "Extended Release (ER) — swallow whole, do not crush",
+  XR: "Extended Release (XR) — swallow whole, do not crush",
+  CR: "Controlled Release (CR) — swallow whole, do not crush",
+  DT: "Dispersible Tablet (DT) — dissolve in water before taking",
+  MD: "Mouth-Dissolving (MD) — place on the tongue to dissolve",
+};
+
+type Screen = "home" | "scanning" | "result" | "gate" | "search" | "settings";
+
+type Gate =
+  | { kind: "flip"; prompt: string; candidates: Medicine[]; photo: string } // photo is a full data URL
+  | { kind: "retake"; tip: string }
+  | { kind: "error"; errorKind: ScanErrorKind; message: string };
+
+/* --------------------------------------------------------------- helpers */
+
+function rupees(value: number): string {
+  return `₹${value.toFixed(2)}`;
+}
+
+function languageOf(code: string): Language {
+  return LANGUAGES.find((language) => language.code === code) ?? LANGUAGES[1];
+}
+
+function errorText(cause: unknown): string {
+  const message = cause instanceof Error ? cause.message : String(cause);
+  return message.replace(/^Error:\s*/i, "");
+}
+
+async function fileToBase64(file: File): Promise<string> {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let binary = "";
+  const chunk = 0x8000;
+  for (let index = 0; index < bytes.length; index += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(index, index + chunk));
+  }
+  return btoa(binary);
+}
+
+/** Colour band on the result banner, by therapeutic category. */
+function bannerTone(category: string | null): string {
+  const text = (category ?? "").toLowerCase();
+  if (/sugar|diabet|glyc/.test(text)) return "sugar";
+  if (/pressure|\bbp\b|cardiac|heart|cholesterol/.test(text)) return "bp";
+  if (/acid|gas|reflux|gastro|ulcer/.test(text)) return "acidity";
+  if (/fever|pain|inflamm/.test(text)) return "pain";
+  if (/infection|antibiotic|bacteria/.test(text)) return "infection";
+  return "other";
+}
+
+function releaseHint(releaseType: string): string | null {
+  return RELEASE_HINTS[releaseType.trim().toUpperCase()] ?? null;
+}
+
+function savingsPercent(brandPrice: number, genericPrice: number): number {
+  if (brandPrice <= 0) return 0;
+  return Math.max(0, Math.round(((brandPrice - genericPrice) / brandPrice) * 100));
+}
+
+function toSaveInput(settings: UserSettings) {
+  return {
+    apiKey: settings.gemini_api_key,
+    opencodeApiKey: settings.opencode_api_key,
+    opencodeBaseUrl: settings.opencode_base_url,
+    geminiModel: settings.gemini_model,
+    opencodeModel: settings.opencode_model,
+    activeProvider: (settings.active_provider === "opencode_zen"
+      ? "opencode_zen"
+      : "gemini") as ProviderId,
+    targetLang: settings.target_lang,
+  };
+}
+
+/* ------------------------------------------------------------------- app */
+
+export default function App() {
+  const [screen, setScreen] = useState<Screen>("home");
+  const [settings, setSettings] = useState<UserSettings>(DEFAULT_SETTINGS);
+  const [stats, setStats] = useState<DbStats | null>(null);
+  const [result, setResult] = useState<ScanResult | null>(null);
+  const [gate, setGate] = useState<Gate | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const [progress, setProgress] = useState("");
+
+  const cameraInput = useRef<HTMLInputElement>(null);
+  const galleryInput = useRef<HTMLInputElement>(null);
+  /** First photo kept so a back-side shot can be merged into one analysis. */
+  const firstPhoto = useRef<string | null>(null);
+  const cancelled = useRef(false);
+
+  useEffect(() => {
+    void loadSettings().then(setSettings);
+    void getDbStats().then(setStats);
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), 2200);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
+  const persist = useCallback(async (next: UserSettings) => {
+    setSettings(next);
+    try {
+      await saveSettings(toSaveInput(next));
+    } catch {
+      /* keep the UI responsive; the sheet surfaces real save errors */
+    }
+  }, []);
+
+  const analyze = useCallback(
+    async (images: string[], mime = "image/jpeg") => {
+      cancelled.current = false;
+      setGate(null);
+      setResult(null);
+      setScreen("scanning");
+      setProgress("Reading medicine strip…");
+      try {
+        const scanResult = await analyzeStrip(images, settings.target_lang);
+        if (cancelled.current) return;
+        if ("Verified" in scanResult.status) {
+          setResult(scanResult);
+          setScreen("result");
+          void haptic("success");
+        } else if ("FlipStripRequired" in scanResult.status) {
+          firstPhoto.current = images[0] ?? null;
+          setGate({
+            kind: "flip",
+            prompt: scanResult.status.FlipStripRequired.prompt,
+            candidates: scanResult.status.FlipStripRequired.candidates,
+            photo: images[0] ? `data:${mime};base64,${images[0]}` : "",
+          });
+          setScreen("gate");
+          void haptic("warning");
+        } else {
+          setGate({ kind: "retake", tip: scanResult.status.RetakeRequired.tip });
+          setScreen("gate");
+          void haptic("warning");
+        }
+      } catch (cause) {
+        if (cancelled.current) return;
+        const message = errorText(cause);
+        setGate({ kind: "error", errorKind: classifyScanError(message), message });
+        setScreen("gate");
+        void haptic("warning");
+      } finally {
+        setProgress("");
+      }
+    },
+    [settings.target_lang]
+  );
+
+  const openShutter = useCallback(() => {
+    void haptic("light");
+    cameraInput.current?.click();
+  }, []);
+
+  const openGallery = useCallback(() => {
+    galleryInput.current?.click();
+  }, []);
+
+  const onPhotoChosen = useCallback(
+    async (event: React.ChangeEvent<HTMLInputElement>) => {
+      const file = event.target.files?.[0];
+      event.target.value = "";
+      if (!file) return;
+      try {
+        const base64 = await fileToBase64(file);
+        const backSide = firstPhoto.current;
+        firstPhoto.current = null;
+        await analyze(backSide ? [backSide, base64] : [base64], file.type || "image/jpeg");
+      } catch (cause) {
+        void haptic("warning");
+        setGate({ kind: "error", errorKind: "unknown", message: errorText(cause) });
+        setScreen("gate");
+      }
+    },
+    [analyze]
+  );
+
+  const cancelScan = useCallback(() => {
+    cancelled.current = true;
+    setProgress("");
+    setScreen("home");
+  }, []);
+
+  const changeLanguage = useCallback(
+    (code: string) => {
+      void persist({ ...settings, target_lang: code });
+    },
+    [persist, settings]
+  );
+
+  return (
+    <div className="screen">
+      <input
+        ref={cameraInput}
+        type="file"
+        accept="image/*"
+        capture="environment"
+        style={{ display: "none" }}
+        onChange={onPhotoChosen}
+      />
+      <input
+        ref={galleryInput}
+        type="file"
+        accept="image/*"
+        style={{ display: "none" }}
+        onChange={onPhotoChosen}
+      />
+
+      {screen === "home" && (
+        <HomeScreen
+          settings={settings}
+          onLanguage={changeLanguage}
+          onShutter={openShutter}
+          onGallery={openGallery}
+          onSearch={() => setScreen("search")}
+          onSettings={() => setScreen("settings")}
+        />
+      )}
+
+      {screen === "scanning" && <ScanningOverlay progress={progress} onCancel={cancelScan} />}
+
+      {screen === "result" && result && (
+        <ResultScreen
+          result={result}
+          targetLang={settings.target_lang}
+          onScanAnother={() => setScreen("home")}
+          onHome={() => setScreen("home")}
+        />
+      )}
+
+      {screen === "gate" && gate && (
+        <GateScreen
+          gate={gate}
+          onRetake={() => {
+            firstPhoto.current = null;
+            openShutter();
+          }}
+          onFlip={() => {
+            openShutter();
+          }}
+          onOfflineSearch={() => setScreen("search")}
+          onOpenSettings={() => setScreen("settings")}
+          onRetry={openShutter}
+          onHome={() => setScreen("home")}
+        />
+      )}
+
+      {screen === "search" && <SearchScreen onBack={() => setScreen("home")} />}
+
+      {screen === "settings" && (
+        <SettingsSheet
+          settings={settings}
+          stats={stats}
+          onClose={() => setScreen("home")}
+          onSaved={(next) => {
+            setSettings(next);
+            void getDbStats().then(setStats);
+            setScreen("home");
+            setToast("Settings saved");
+          }}
+          onOfflineSearch={() => setScreen("search")}
+        />
+      )}
+
+      {toast && <div className="toast">{toast}</div>}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------ screen one */
+
+function HomeScreen({
+  settings,
+  onLanguage,
+  onShutter,
+  onGallery,
+  onSearch,
+  onSettings,
+}: {
+  settings: UserSettings;
+  onLanguage: (code: string) => void;
+  onShutter: () => void;
+  onGallery: () => void;
+  onSearch: () => void;
+  onSettings: () => void;
+}) {
+  return (
+    <>
+      <header className="topbar">
+        <label className="pill-select">
+          <span className="visually-hidden">Explanation language</span>
+          <select
+            value={settings.target_lang}
+            onChange={(event) => onLanguage(event.target.value)}
+          >
+            {LANGUAGES.map((language) => (
+              <option key={language.code} value={language.code}>
+                {language.label}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <button
+          className="icon gear"
+          onClick={onSettings}
+          aria-label="Settings and provider setup"
+        >
+          Settings
+          {providerNeedsKey(settings) && <span className="dot" aria-hidden="true" />}
+        </button>
+      </header>
+
+      <div className="viewfinder">
+        <div className="viewfinder-guide">
+          <span>Place strip inside box. Tilt slightly if shiny.</span>
+        </div>
+      </div>
+
+      {!isTauri() && (
+        <p className="hint">Browser preview: scanning needs the phone app.</p>
+      )}
+
+      <div className="thumbzone">
+        <button className="capture" onClick={onShutter}>
+          Take Photo
+        </button>
+        <div className="row-2">
+          <button className="secondary" onClick={onGallery}>
+            From Gallery
+          </button>
+          <button className="secondary" onClick={onSearch}>
+            Offline Search
+          </button>
+        </div>
+      </div>
+    </>
+  );
+}
+
+function ScanningOverlay({ progress, onCancel }: { progress: string; onCancel: () => void }) {
+  return (
+    <div className="overlay" role="status" aria-live="polite">
+      <span className="spinner big" aria-hidden="true" />
+      <p className="overlay-title">{progress || "Reading medicine strip…"}</p>
+      <p className="overlay-hint">Please wait a few seconds.</p>
+      <button className="secondary overlay-cancel" onClick={onCancel}>
+        Cancel
+      </button>
+    </div>
+  );
+}
+
+/* ----------------------------------------------------------- screen two */
+
+function ResultScreen({
+  result,
+  targetLang,
+  onScanAnother,
+  onHome,
+}: {
+  result: ScanResult;
+  targetLang: string;
+  onScanAnother: () => void;
+  onHome: () => void;
+}) {
+  const [listenNote, setListenNote] = useState<string | null>(null);
+
+  if (!("Verified" in result.status)) return null;
+  const { medicine, generic_alternative: generic } = result.status.Verified;
+  const language = languageOf(targetLang);
+  const useText =
+    result.explanation_localized ??
+    result.purpose_en ??
+    medicine?.common_use_en ??
+    "No plain-language use is stored for this composition.";
+  const category = result.plain_category ?? medicine?.plain_category ?? "Medicine";
+  const release = medicine ? releaseHint(medicine.release_type) : null;
+
+  const listen = () => {
+    const synth = typeof window !== "undefined" ? window.speechSynthesis : undefined;
+    if (!synth) {
+      setListenNote("This phone cannot read aloud. Please read the text on screen.");
+      return;
+    }
+    const speech = new SpeechSynthesisUtterance(`${category}. ${useText}`);
+    speech.lang = language.locale;
+    speech.onerror = () =>
+      setListenNote(`No ${language.label} voice is installed on this phone.`);
+    setListenNote(null);
+    synth.cancel();
+    synth.speak(speech);
+  };
+
+  return (
+    <>
+      <div className={`banner tone-${bannerTone(category)}`}>
+        <p className="banner-title">{category.toUpperCase()}</p>
+        <p className="banner-sub">{result.purpose_en ?? "Purpose read from the strip"}</p>
+      </div>
+
+      <button className="listen" onClick={listen}>
+        Listen
+      </button>
+      {listenNote && <p className="hint">{listenNote}</p>}
+
+      <section className="card ok">
+        <p className="label">
+          {medicine ? "This medicine" : "Identified by salt — brand cut off"}
+        </p>
+        <p className="value big">{medicine?.brand_name ?? category}</p>
+        <p className="value small">
+          {medicine?.raw_composition ?? generic?.canonical_salt_key ?? "Composition read"}
+        </p>
+        {medicine && (
+          <div className="row">
+            <span className="price mono">{rupees(medicine.price_inr)}</span>
+            <span className="value small">{medicine.pack_size}</span>
+          </div>
+        )}
+        {medicine && <p className="hint">{medicine.manufacturer}</p>}
+      </section>
+
+      {release && <p className="release-pill">{release}</p>}
+
+      <section className="card">
+        <p className="label">What it is used for</p>
+        <p className="value">{useText}</p>
+        <p className="hint">Shown in {language.label}</p>
+      </section>
+
+      {generic && (
+        <section className="card savings-card">
+          <p className="label">Janaushadhi alternative</p>
+          <p className="value">{generic.generic_name}</p>
+          <p className="value small">
+            {generic.canonical_salt_key} · {generic.release_type} · {generic.unit_size}
+          </p>
+          <div className="row">
+            <span className="value small">Brand {medicine ? rupees(medicine.price_inr) : "—"}</span>
+            <span className="value small">Janaushadhi {rupees(generic.mrp_inr)}</span>
+          </div>
+          {medicine && savingsPercent(medicine.price_inr, generic.mrp_inr) > 0 && (
+            <p className="savings">
+              Save {rupees(medicine.price_inr - generic.mrp_inr)} per strip —{" "}
+              {savingsPercent(medicine.price_inr, generic.mrp_inr)}% cheaper
+            </p>
+          )}
+          <p className="value small mono">Drug code {generic.drug_code}</p>
+        </section>
+      )}
+
+      <p className="safety">{SAFETY_LINE}</p>
+
+      <div className="sticky-action">
+        <button className="primary" onClick={onScanAnother}>
+          Scan Another Strip
+        </button>
+        <button className="link" onClick={onHome}>
+          Back to camera
+        </button>
+      </div>
+    </>
+  );
+}
+
+/* --------------------------------------------------------- screen three */
+
+function GateScreen({
+  gate,
+  onRetake,
+  onFlip,
+  onOfflineSearch,
+  onOpenSettings,
+  onRetry,
+  onHome,
+}: {
+  gate: Gate;
+  onRetake: () => void;
+  onFlip: () => void;
+  onOfflineSearch: () => void;
+  onOpenSettings: () => void;
+  onRetry: () => void;
+  onHome: () => void;
+}) {
+  if (gate.kind === "flip") {
+    const names = gate.candidates.map((candidate) => candidate.brand_name);
+    return (
+      <>
+        <h1 className="title">Flip the strip</h1>
+        {gate.photo && (
+          <img className="thumb" src={gate.photo} alt="Photo taken" />
+        )}
+        <div className="card warn">
+          <p className="value">{gate.prompt}</p>
+          {names.length > 0 && (
+            <p className="value small">Could be {names.join(" or ")}</p>
+          )}
+        </div>
+        <p className="hint">Flip the strip over and take 1 photo of the shiny back.</p>
+        <div className="sticky-action">
+          <button className="primary" onClick={onFlip}>
+            Take Back-Side Photo
+          </button>
+          <button className="link" onClick={onHome}>
+            Cancel
+          </button>
+        </div>
+      </>
+    );
+  }
+
+  if (gate.kind === "retake") {
+    return (
+      <>
+        <h1 className="title">Retake the photo</h1>
+        <div className="card warn">
+          <p className="value">{gate.tip}</p>
+        </div>
+        <ul className="tips">
+          <li>Hold the phone flat above the strip.</li>
+          <li>Fill the box with the printed name.</li>
+          <li>Avoid glare from a tube light.</li>
+        </ul>
+        <div className="sticky-action">
+          <button className="primary" onClick={onRetake}>
+            Retake Photo
+          </button>
+          <button className="link" onClick={onHome}>
+            Cancel
+          </button>
+        </div>
+      </>
+    );
+  }
+
+  const copy: Record<ScanErrorKind, { title: string; body: string }> = {
+    auth: {
+      title: "Provider key problem",
+      body: "AI provider key is missing or invalid.",
+    },
+    model: {
+      title: "Model cannot read photos",
+      body: "The selected model cannot read photos. Choose a vision-capable model in Settings.",
+    },
+    rate: {
+      title: "Too many scans",
+      body: "Too many scans right now. Wait a few seconds or switch provider in Settings.",
+    },
+    offline: {
+      title: "No internet",
+      body: "No internet connection. You can still search medicines offline.",
+    },
+    unknown: {
+      title: "Scan failed",
+      body: "Something went wrong while reading the strip. Please try again.",
+    },
+  };
+  const { title, body } = copy[gate.errorKind];
+
+  return (
+    <>
+      <h1 className="title">{title}</h1>
+      <div className="card warn">
+        <p className="value">{body}</p>
+        <p className="hint mono">{gate.message}</p>
+      </div>
+      <div className="sticky-action">
+        {gate.errorKind === "offline" ? (
+          <button className="primary" onClick={onOfflineSearch}>
+            Offline Search
+          </button>
+        ) : gate.errorKind === "rate" ? (
+          <>
+            <button className="primary" onClick={onRetry}>
+              Retry
+            </button>
+            <button className="secondary" onClick={onOpenSettings}>
+              Switch Provider
+            </button>
+          </>
+        ) : (
+          <>
+            <button className="primary" onClick={onOpenSettings}>
+              Open Settings
+            </button>
+            <button className="secondary" onClick={onRetry}>
+              Retry
+            </button>
+          </>
+        )}
+        <button className="link" onClick={onHome}>
+          Back to camera
+        </button>
+      </div>
+    </>
+  );
+}
+
+/* -------------------------------------------------------------- search */
+
+function SearchScreen({ onBack }: { onBack: () => void }) {
+  const [query, setQuery] = useState("");
+  const [rows, setRows] = useState<MedicineSummary[]>([]);
+  const [searching, setSearching] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const runSearch = useCallback(async (value: string) => {
+    if (!value.trim()) {
+      setRows([]);
+      return;
+    }
+    setSearching(true);
+    setError(null);
+    try {
+      setRows(await searchMedicine(value));
+    } catch (cause) {
+      setError(errorText(cause));
+      setRows([]);
+    } finally {
+      setSearching(false);
+    }
+  }, []);
+
+  return (
+    <>
+      <div className="row">
+        <h1 className="title">Offline search</h1>
+        <button className="icon" onClick={onBack}>
+          Back
+        </button>
+      </div>
+
+      <input
+        className="input"
+        value={query}
+        placeholder="Type the strip name"
+        inputMode="search"
+        autoComplete="off"
+        onChange={(event) => {
+          setQuery(event.target.value);
+          void runSearch(event.target.value);
+        }}
+      />
+
+      {error && <p className="error">{error}</p>}
+      {searching && <p className="hint">Searching…</p>}
+      {!searching && query.trim() && rows.length === 0 && (
+        <p className="hint">Nothing matched. Check the spelling on the foil.</p>
+      )}
+
+      <ul className="list">
+        {rows.map((medicine) => (
+          <li key={`${medicine.brand_name}-${medicine.pack_size}`} className="card">
+            <p className="value">{medicine.brand_name}</p>
+            <p className="value small">{medicine.common_use_en}</p>
+            <div className="row">
+              <span className="price mono">{rupees(medicine.price_inr)}</span>
+              <span className="value small">{medicine.pack_size}</span>
+            </div>
+            <p className="hint">{medicine.manufacturer}</p>
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
+/* ------------------------------------------------------- settings sheet */
+
+function SettingsSheet({
+  settings,
+  stats,
+  onClose,
+  onSaved,
+  onOfflineSearch,
+}: {
+  settings: UserSettings;
+  stats: DbStats | null;
+  onClose: () => void;
+  onSaved: (next: UserSettings) => void;
+  onOfflineSearch: () => void;
+}) {
+  const [active, setActive] = useState<ProviderId>(
+    settings.active_provider === "opencode_zen" ? "opencode_zen" : "gemini"
+  );
+  const [geminiKey, setGeminiKey] = useState(settings.gemini_api_key ?? "");
+  const [opencodeKey, setOpencodeKey] = useState(settings.opencode_api_key ?? "");
+  const [geminiModel, setGeminiModel] = useState(settings.gemini_model ?? "");
+  const [opencodeModel, setOpencodeModel] = useState(settings.opencode_model ?? "");
+  const [baseUrl, setBaseUrl] = useState(
+    settings.opencode_base_url ?? OPENCODE_DEFAULT_BASE_URL
+  );
+  const [reveal, setReveal] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const save = async () => {
+    setSaving(true);
+    setError(null);
+    const next: UserSettings = {
+      ...settings,
+      gemini_api_key: geminiKey.trim() || null,
+      opencode_api_key: opencodeKey.trim() || null,
+      opencode_base_url: baseUrl.trim() || null,
+      gemini_model: geminiModel.trim() || null,
+      opencode_model: opencodeModel.trim() || null,
+      active_provider: active,
+    };
+    try {
+      await saveSettings(toSaveInput(next));
+      onSaved(next);
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const presets = active === "gemini" ? GEMINI_MODEL_PRESETS : OPENCODE_MODEL_PRESETS;
+  const model = active === "gemini" ? geminiModel : opencodeModel;
+  const setModel = active === "gemini" ? setGeminiModel : setOpencodeModel;
+
+  return (
+    <div className="sheet-backdrop" role="dialog" aria-modal="true" aria-label="Settings">
+      <div className="sheet">
+        <div className="sheet-head">
+          <h1 className="title">Settings</h1>
+          <button className="icon" onClick={onClose}>
+            Close
+          </button>
+        </div>
+
+        <p className="label">Active provider</p>
+        <div className="segmented">
+          <button
+            className="seg"
+            aria-pressed={active === "gemini"}
+            onClick={() => setActive("gemini")}
+          >
+            Gemini
+          </button>
+          <button
+            className="seg"
+            aria-pressed={active === "opencode_zen"}
+            onClick={() => setActive("opencode_zen")}
+          >
+            OpenCode
+          </button>
+        </div>
+
+        <div className="card">
+          <div className="row">
+            <p className="label">API key</p>
+            <button className="icon tiny" onClick={() => setReveal(!reveal)}>
+              {reveal ? "Hide" : "Show"}
+            </button>
+          </div>
+          <input
+            className="input"
+            type={reveal ? "text" : "password"}
+            value={active === "gemini" ? geminiKey : opencodeKey}
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="Paste key"
+            onChange={(event) =>
+              active === "gemini"
+                ? setGeminiKey(event.target.value)
+                : setOpencodeKey(event.target.value)
+            }
+          />
+          <p className="hint">Stored on this phone only.</p>
+        </div>
+
+        <div className="card">
+          <p className="label">Model ID</p>
+          <div className="chips">
+            {presets.map((preset) => (
+              <button
+                key={preset}
+                className="chip"
+                aria-pressed={model === preset}
+                onClick={() => setModel(preset)}
+              >
+                {preset}
+              </button>
+            ))}
+          </div>
+          <input
+            className="input"
+            value={model}
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="Any vision model ID"
+            onChange={(event) => setModel(event.target.value)}
+          />
+        </div>
+
+        {active === "opencode_zen" && (
+          <details className="card advanced">
+            <summary>Advanced: Base URL</summary>
+            <input
+              className="input"
+              value={baseUrl}
+              autoComplete="off"
+              spellCheck={false}
+              onChange={(event) => setBaseUrl(event.target.value)}
+            />
+            <p className="hint">Default: {OPENCODE_DEFAULT_BASE_URL}</p>
+          </details>
+        )}
+
+        {error && <p className="error">{error}</p>}
+
+        <div className="sticky-action">
+          <button className="primary" onClick={save} disabled={saving}>
+            {saving ? "Saving…" : "Save Settings"}
+          </button>
+        </div>
+
+        <div className="card">
+          <p className="label">Offline database</p>
+          <p className="value small">
+            {stats ? `${stats.brands} brands · ${stats.generics} generics` : "Loading…"}
+          </p>
+          <button className="secondary" onClick={onOfflineSearch}>
+            Open Offline Search
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
