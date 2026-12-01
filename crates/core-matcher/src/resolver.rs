@@ -28,7 +28,8 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             plain_category TEXT,
             common_use_en TEXT
          );
-         CREATE VIRTUAL TABLE brands_fts USING fts5(brand_name_norm, raw_composition, tokenize='trigram');
+         CREATE VIRTUAL TABLE brands_fts USING fts5(brand_name_norm, raw_composition,
+             content='brands', content_rowid='id', tokenize='trigram', detail='none');
          CREATE TABLE IF NOT EXISTS janaushadhi_generics (
             drug_code TEXT PRIMARY KEY,
             generic_name TEXT,
@@ -86,9 +87,10 @@ fn generic_for(conn: &Connection, salt_key: &str, release: &str) -> Result<Optio
 }
 
 /// SQLite-only candidate recall. Trigram FTS matches substrings of 3+ chars
-/// anywhere in the brand or composition ("comet" finds "glycomet"). Short
-/// tokens such as "GP"/"H"/"40" and sparse FTS hits fall back to a bounded
-/// LIKE + salt-key query. The pool is capped before fuzzy scoring.
+/// anywhere in the brand or composition ("comet" finds "glycomet"). Sparse
+/// hits fall back to a bounded LIKE on 3+ char tokens plus the salt key.
+/// 1-2 char tokens (H, GP, 40) never drive recall - they only disambiguate
+/// candidates already recalled. The pool is capped before fuzzy scoring.
 pub fn candidate_ids(conn: &Connection, brand: &str, composition: &str) -> Vec<i64> {
     let mut tokens: Vec<String> = Vec::new();
     for token in normalize_brand(brand)
@@ -132,7 +134,7 @@ pub fn candidate_ids(conn: &Connection, brand: &str, composition: &str) -> Vec<i
     if ranked.len() < 5 {
         let mut clauses: Vec<&str> = Vec::new();
         let mut values: Vec<String> = Vec::new();
-        for token in &tokens {
+        for token in tokens.iter().filter(|t| t.chars().count() >= 3) {
             clauses.push("brand_name_norm LIKE ?");
             values.push(format!("%{}%", token));
         }
@@ -257,6 +259,34 @@ pub fn resolve(conn: &Connection, extractions: &[StripExtraction]) -> Result<Sca
         return Ok(retake(
             "Nothing readable on this photo. Show the front for the brand or the back for the composition.",
         ));
+    }
+
+    // Short-only fragments cannot be recalled: trigram needs 3 chars and a
+    // LIKE scan would flood the pool. Keep short tokens for scoring only.
+    let brand_tokens: Vec<String> = normalize_brand(&brand_text)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    if composition_text.trim().is_empty()
+        && !brand_tokens.is_empty()
+        && brand_tokens.iter().all(|t| t.chars().count() < 3)
+    {
+        if quality_issue != "none" {
+            return Ok(retake(
+                "Only a short fragment is visible and the photo is unclear. Photograph the whole strip in good light.",
+            ));
+        }
+        return Ok(ScanResult {
+            status: ResolutionStatus::FlipStripRequired {
+                candidates: Vec::new(),
+                prompt: format!(
+                    "Only the short fragment \"{}\" is readable. Photograph the full strip name or its composition side before use.",
+                    brand_text.trim()
+                ),
+            },
+            plain_category: None,
+            purpose_en: None,
+        });
     }
 
     let salt_key = canonical_salt(&composition_text);

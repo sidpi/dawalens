@@ -105,12 +105,10 @@ fn run(args: Args) -> Result<()> {
                 row.common_use_en
             ],
         )?;
-        tx.execute(
-            "INSERT INTO brands_fts (rowid, brand_name_norm, raw_composition) VALUES (?1, ?2, ?3)",
-            params![id, norm, row.raw_composition],
-        )?;
         brand_count += 1;
     }
+    // External-content FTS: build the index from the brands rows just inserted.
+    tx.execute("INSERT INTO brands_fts (brands_fts) VALUES ('rebuild')", [])?;
 
     let mut generic_count = 0;
     for row in csv::Reader::from_path(&args.generics)?.deserialize::<GenericRow>() {

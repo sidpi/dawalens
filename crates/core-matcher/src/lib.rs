@@ -208,6 +208,26 @@ mod tests {
     }
 
     #[test]
+    fn short_only_fragment_flips_without_a_like_scan() {
+        let conn = test_db();
+        let result = resolve(&conn, &[extraction(Some("H"), None)]).unwrap();
+        match result.status {
+            ResolutionStatus::FlipStripRequired { candidates, prompt } => {
+                assert!(candidates.is_empty());
+                assert!(prompt.contains("short fragment"));
+            }
+            other => panic!("expected FlipStripRequired, got {:?}", other),
+        }
+
+        let mut poor = extraction(Some("H"), None);
+        poor.quality_issue = "cut_off".to_string();
+        assert!(matches!(
+            resolve(&conn, &[poor]).unwrap().status,
+            ResolutionStatus::RetakeRequired { .. }
+        ));
+    }
+
+    #[test]
     fn blurry_low_confidence_scan_asks_for_a_retake() {
         let conn = test_db();
         let mut scan = extraction(Some("Telma 40"), None);
