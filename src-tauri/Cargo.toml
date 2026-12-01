@@ -22,3 +22,5 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 base64 = "0.22"
 core-matcher = { path = "../crates/core-matcher" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# Pure-Rust zstd decoding for the compressed seed DB (Android-safe, no C build).
+ruzstd = "0.7"

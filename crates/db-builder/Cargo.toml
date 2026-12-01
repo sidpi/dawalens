@@ -10,3 +10,5 @@ serde.workspace = true
 csv.workspace = true
 clap.workspace = true
 thiserror.workspace = true
+# Build-time only: the app decompresses with pure-Rust ruzstd.
+zstd = "0.13"

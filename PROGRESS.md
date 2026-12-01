@@ -108,6 +108,42 @@ On this machine any listener that asks for `0.0.0.0` binds `127.0.0.1` only — 
 
 Use the APK flow above for on-device runs. `adb reverse tcp:1420 tcp:1420` is the untried option for restoring hot reload.
 
+### Phase 6: full 253k Kaggle ingestion (`crates/db-builder`, resolver, bootstrap)
+- Data reality first: `data/raw/` was empty, so both public exports were pulled unauthenticated from
+  Kaggle's API. The *healtcare-dataset* (248,218 rows) has **no** composition/price/pack/manufacturer —
+  it only carries `use0..use4`, `Therapeutic Class`, substitutes and side effects. The spec's columns
+  (`short_composition1/2`, `price(₹)`, `Is_discontinued`, `pack_size_label`, `type`) belong to the
+  A-Z export (253,973 rows). The builder ingests the A-Z file as brands and joins uses by
+  `normalize_brand(name)`.
+- `db-builder` rewritten into `columns.rs` (BOM/punctuation-proof header auto-detection across all
+  three layouts), `clean.rs` (price `₹`/`Rs.`/commas/`NA` → `NULL`, dosage form from pack label,
+  160-char `common_use_en`), `classify.rs` (fixed salt-keyword badge table → use text → therapeutic
+  class → `General Medicine`, zero LLM calls), `ingest.rs` (single-pass streaming, dedupe on
+  `(brand, salt, release, pack)` preferring available+priced, one transaction, FTS rebuild, `VACUUM`).
+- Result: 253,973 read → 252,660 inserted (1,313 duplicates), 225,910 enriched, 7,876 discontinued
+  kept, 119.4 MB DB, 25.2 MB `.zst`, 16 s build (release), coverage Antibiotic 30.7% / Fever-Pain
+  16.6% / General 16.2% / Acidity 10.4% / Allergy 9.1% / BP 5.2% / Sugar 4.9% / rest <3%.
+- **Bug found and fixed**: `brands_fts` used `detail='none'`, and the trigram tokenizer rewrites any
+  4+ char query term into a phrase, which `detail='none'` rejects — so every real FTS query had been
+  failing silently and recall fell back to a `LIKE` scan (and `search_medicine_manual` errored). FTS
+  now uses the default detail; bm25 ordering was measured at 30–114 ms over composition words, so
+  ranking is done in Rust over a capped 150-candidate pool with per-token probes (<1 ms).
+- Retrieval is now two-stage: exact brand → prefix range scan → exact salt+release index → capped
+  trigram probes (brand tokens first, form words filtered) → weighted Rust scoring and safety gates.
+- Scoring fixes forced by real 253k rows: containment scaled by nearest-prefix tightness so `Pan-D`
+  beats `Astrapan-D` and `dolo 650` beats `Aeldolo 650mg`; brand comparison strips form/release words
+  (`Capsule PR`, `Tablet`) so a printed `Pan-D` matches `Pan-D Capsule PR`; release is read from
+  brand+composition together (`Glycomet 500 SR` prints the marker on the brand); an unprinted marker
+  scores 0.35 instead of vetoing, while an explicit mismatch still scores 0; the LASA gate compares
+  against the best *different-salt* candidate using a relative gap.
+- `core-matcher/tests/mobile_db.rs`: 7 real-data tests (gate strips, SR, LASA flip, back-side-only,
+  trigram recall at 253k, latency). Release timings 0.93–1.47 ms.
+- Mobile bundle: `db_bootstrap` streams the embedded `.zst` via pure-Rust `ruzstd` into
+  `medicines.db.tmp` then renames; version comparison is now exact text (`v3-kaggle-253k`) instead of
+  numeric-only, which would never have replaced the old 50-row DB. `build.rs` embeds `.zst` when
+  present and the raw 119 MB DB otherwise.
+- `data/raw/` is gitignored (hundreds of MB of downloads).
+
 ## Known open items
 - Camera → scan → result has not been exercised end-to-end on the phone yet (needs a real strip; the free OpenCode fallback is the zero-key path). The new `save_settings` shape means the installed APK must be rebuilt before provider switching works on device.
 - In-app camera verified on the phone (`RZCY91DT9QF`, 1080×2340): the activity launches from `capture_photo`, CameraX opens a live capture session (`CameraCaptureSession.onReady OPENED`), the torch pill is shown (flash unit detected) and the uiautomator bounds confirm nothing is clipped — `Close` 131–267, `Torch off` 131–267 (right edge 1038 of 1080), hint 1961–2066, `Take photo` 2066–2270 (204 px = 78 dp) with the gesture bar below it. Still to confirm by hand: torch beam, capture → scan → flip flow with a real strip.

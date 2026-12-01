@@ -1,6 +1,9 @@
 /target/
 *.db
-!src-tauri/resources/medicines.db
+# The 119 MB raw DB is a local build artifact; the APK embeds medicines.db.zst
+src-tauri/resources/medicines.db
 node_modules/
 dist/
 src-tauri/gen/
+# Downloaded Kaggle exports (hundreds of MB); rebuild with db-builder
+data/raw/

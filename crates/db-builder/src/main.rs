@@ -1,153 +1,179 @@
+//! Build `medicines.db` from Indian medicine CSVs.
+//!
+//! The 253k-row Kaggle exports are read once, cleaned, classified, deduped and
+//! bulk-loaded in one transaction; the FTS index is rebuilt afterwards and the
+//! file is vacuumed so it stays small enough to embed in the Android APK.
+//!
+//! Column names are auto-detected, so the same binary ingests the A-Z Kaggle
+//! export, the usage/side-effects export and the hand-written sample CSVs.
+
+mod classify;
+mod clean;
+mod columns;
+mod ingest;
+
 use std::path::PathBuf;
 
 use clap::Parser;
-use core_matcher::normalizer::{canonical_salt, normalize_brand, release_type};
-use core_matcher::resolver::init_schema;
-use rusqlite::{params, Connection};
-use serde::Deserialize;
-use thiserror::Error;
 
-#[derive(Debug, Error)]
-enum BuildError {
-    #[error("io: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("csv: {0}")]
-    Csv(#[from] csv::Error),
-    #[error("db: {0}")]
-    Db(#[from] rusqlite::Error),
-    #[error("matcher: {0}")]
-    Matcher(#[from] core_matcher::DawaError),
-}
-
-type Result<T> = std::result::Result<T, BuildError>;
+use ingest::BuildRequest;
 
 #[derive(Parser)]
-#[command(name = "db-builder", about = "Build medicines.db from brand and Janaushadhi CSVs")]
+#[command(
+    name = "db-builder",
+    about = "Build medicines.db from Indian medicine CSVs (Kaggle A-Z export, Janaushadhi)"
+)]
 struct Args {
-    #[arg(long, default_value = "data/sample_50_indian_medicines.csv")]
-    brands: PathBuf,
-    #[arg(long, default_value = "data/sample_janaushadhi.csv")]
-    generics: PathBuf,
-    #[arg(long, default_value = "data/medicines.db")]
+    /// Brand CSV file(s) or directories, e.g. data/raw/kaggle_az_india
+    #[arg(long, num_args = 1.., default_value = "data/raw/kaggle_az_india")]
+    brands: Vec<PathBuf>,
+
+    /// Optional uses/therapeutic-class CSV(s) joined by medicine name
+    #[arg(long, num_args = 1.., default_value = "data/raw/kaggle_all_india")]
+    uses: Vec<PathBuf>,
+
+    /// PMBJP Janaushadhi generic CSV(s)
+    #[arg(long, num_args = 1.., default_value = "data/sample_janaushadhi.csv")]
+    generics: Vec<PathBuf>,
+
+    /// Output database
+    #[arg(long, default_value = "src-tauri/resources/medicines.db")]
     out: PathBuf,
+
+    /// Where the mobile bootstrap version marker is written
+    #[arg(long, default_value = "src-tauri/resources/db_version.txt")]
+    db_version_out: PathBuf,
+
+    /// Version marker bundled with the app; bumping it replaces the phone's DB
+    #[arg(long, default_value = "v3-kaggle-253k")]
+    version_label: String,
+
+    /// all | allopathy | ayurveda | homeopathy ... (matches the dataset's type)
+    #[arg(long, default_value = "all")]
+    category: String,
+
+    /// Also write `<out>.zst` for the compressed mobile bundle
+    #[arg(long)]
+    compress: bool,
+
+    /// Stop after N raw rows (smoke tests on the 89 MB export)
+    #[arg(long)]
+    limit: Option<usize>,
 }
 
-#[derive(Debug, Deserialize)]
-struct BrandRow {
-    brand_name: String,
-    manufacturer: String,
-    price_inr: f64,
-    pack_size: String,
-    raw_composition: String,
-    #[serde(default)]
-    release_type: String,
-    dosage_form: String,
-    therapeutic_class: String,
-    plain_category: String,
-    common_use_en: String,
+fn expand_csvs(paths: &[PathBuf], role: &str, required: bool) -> Result<Vec<PathBuf>, String> {
+    let mut files = Vec::new();
+    for path in paths {
+        if path.is_dir() {
+            let mut found: Vec<PathBuf> = std::fs::read_dir(path)
+                .map_err(|error| format!("{role}: read {}: {error}", path.display()))?
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.path())
+                .filter(|candidate| {
+                    candidate.is_file()
+                        && candidate
+                            .extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("csv"))
+                })
+                .collect();
+            found.sort();
+            if found.is_empty() && required {
+                return Err(format!(
+                    "{role}: no CSV files inside {} — download the dataset there first",
+                    path.display()
+                ));
+            }
+            files.extend(found);
+        } else if path.is_file() {
+            files.push(path.clone());
+        } else if required {
+            return Err(format!("{role}: {} does not exist", path.display()));
+        }
+    }
+    Ok(files)
 }
 
-#[derive(Debug, Deserialize)]
-struct GenericRow {
-    drug_code: String,
-    generic_name: String,
-    canonical_composition: String,
-    #[serde(default)]
-    release_type: String,
-    dosage_form: String,
-    unit_size: String,
-    mrp_inr: f64,
-}
-
-fn run(args: Args) -> Result<()> {
-    match std::fs::remove_file(&args.out) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
+fn human(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
     }
-
-    let mut conn = Connection::open(&args.out)?;
-    init_schema(&conn)?;
-    let tx = conn.transaction()?;
-
-    let mut brand_count = 0;
-    for (i, row) in csv::Reader::from_path(&args.brands)?
-        .deserialize::<BrandRow>()
-        .enumerate()
-    {
-        let row = row?;
-        let id = i as i64 + 1;
-        let norm = normalize_brand(&row.brand_name);
-        let release = if row.release_type.trim().is_empty() {
-            release_type(&row.raw_composition)
-        } else {
-            row.release_type.trim().to_uppercase()
-        };
-        let key = canonical_salt(&row.raw_composition);
-        tx.execute(
-            "INSERT INTO brands (id, brand_name, brand_name_norm, manufacturer, price_inr,
-             pack_size, canonical_salt_key, raw_composition, release_type, dosage_form,
-             therapeutic_class, plain_category, common_use_en)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            params![
-                id,
-                row.brand_name,
-                norm,
-                row.manufacturer,
-                row.price_inr,
-                row.pack_size,
-                key,
-                row.raw_composition,
-                release,
-                row.dosage_form,
-                row.therapeutic_class,
-                row.plain_category,
-                row.common_use_en
-            ],
-        )?;
-        brand_count += 1;
-    }
-    // External-content FTS: build the index from the brands rows just inserted.
-    tx.execute("INSERT INTO brands_fts (brands_fts) VALUES ('rebuild')", [])?;
-
-    let mut generic_count = 0;
-    for row in csv::Reader::from_path(&args.generics)?.deserialize::<GenericRow>() {
-        let row = row?;
-        let release = if row.release_type.trim().is_empty() {
-            release_type(&row.canonical_composition)
-        } else {
-            row.release_type.trim().to_uppercase()
-        };
-        tx.execute(
-            "INSERT INTO janaushadhi_generics (drug_code, generic_name, canonical_salt_key,
-             release_type, dosage_form, unit_size, mrp_inr) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                row.drug_code,
-                row.generic_name,
-                canonical_salt(&row.canonical_composition),
-                release,
-                row.dosage_form,
-                row.unit_size,
-                row.mrp_inr
-            ],
-        )?;
-        generic_count += 1;
-    }
-
-    tx.commit()?;
-    println!(
-        "Wrote {} brands and {} Janaushadhi generics to {}",
-        brand_count,
-        generic_count,
-        args.out.display()
-    );
-    Ok(())
+    format!("{value:.1} {}", UNITS[unit])
 }
 
 fn main() {
     let args = Args::parse();
-    if let Err(e) = run(args) {
-        eprintln!("db-builder: {e}");
-        std::process::exit(1);
+    let request = BuildRequest {
+        brand_files: match expand_csvs(&args.brands, "brands", true) {
+            Ok(files) => files,
+            Err(error) => fail(&error),
+        },
+        uses_files: expand_csvs(&args.uses, "uses", false).unwrap_or_default(),
+        generic_files: expand_csvs(&args.generics, "generics", false).unwrap_or_default(),
+        out: args.out.clone(),
+        db_version_out: args.db_version_out.clone(),
+        version_label: args.version_label.clone(),
+        category: args.category.clone(),
+        compress: args.compress,
+        limit: args.limit,
+    };
+
+    let report = match ingest::run(&request) {
+        Ok(report) => report,
+        Err(error) => fail(&error),
+    };
+
+    println!("DawaLens database build");
+    println!("  output        : {} ({})", request.out.display(), human(report.db_bytes));
+    if let Some(bytes) = report.zst_bytes {
+        println!(
+            "  compressed    : {}.zst ({})",
+            request.out.display(),
+            human(bytes)
+        );
     }
+    println!("  version label : {}", request.version_label);
+    println!("  rows read     : {}", report.stats.raw_rows);
+    println!("  rows inserted : {}", report.inserted);
+    println!(
+        "  dropped       : {} duplicates, {} filtered by --category, {} empty brand, {} bad records",
+        report.stats.duplicates,
+        report.stats.filtered_by_category,
+        report.stats.skipped_empty_brand,
+        report.stats.csv_errors
+    );
+    println!(
+        "  enriched      : {} rows gained uses text",
+        report.stats.enriched
+    );
+    println!(
+        "  discontinued  : {} rows kept (last in duplicate preference)",
+        report.discontinued
+    );
+    println!("  Janaushadhi   : {} generics", report.generics);
+    if report.inserted > 0 {
+        println!(
+            "  generic match : {:.1}% of brands join a PMBJP generic on salt+release",
+            100.0 * report.generics_matched as f64 / report.inserted as f64
+        );
+    }
+    println!("  coverage:");
+    for (category, count) in &report.coverage {
+        println!(
+            "    {:<26} {:>7}  {:>5.1}%",
+            category,
+            count,
+            100.0 * *count as f64 / report.inserted as f64
+        );
+    }
+    println!("  elapsed       : {} ms", report.elapsed_ms);
+}
+
+fn fail(message: &str) -> ! {
+    eprintln!("db-builder: {message}");
+    std::process::exit(1);
 }

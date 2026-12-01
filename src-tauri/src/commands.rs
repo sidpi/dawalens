@@ -141,16 +141,22 @@ pub fn search_medicine_manual(
     let columns = "brand_name, manufacturer, price_inr, pack_size, plain_category, common_use_en";
 
     let mut results = Vec::new();
-    if fragment.chars().count() >= 3 {
+    // One phrase per token: a single quoted phrase would demand the whole query
+    // as contiguous text, which misses "Pan D" style spacing in the database.
+    let phrases: Vec<String> = fragment
+        .split_whitespace()
+        .filter(|token| token.chars().count() >= 3)
+        .map(|token| format!("\"{}\"", token))
+        .collect();
+    if !phrases.is_empty() {
         let mut stmt = conn
             .prepare(&format!(
                 "SELECT b.{columns} FROM brands_fts f JOIN brands b ON b.id = f.rowid
                  WHERE brands_fts MATCH ?1 ORDER BY bm25(brands_fts) LIMIT 20"
             ))
             .map_err(|error| error.to_string())?;
-        let phrase = format!("\"{}\"", fragment);
         let rows = stmt
-            .query_map(params![phrase], |row| {
+            .query_map(params![phrases.join(" OR ")], |row| {
                 Ok(MedicineSummary {
                     brand_name: row.get(0)?,
                     manufacturer: row.get(1)?,

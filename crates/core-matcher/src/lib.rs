@@ -72,8 +72,8 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO brands_fts (rowid, brand_name_norm, raw_composition) VALUES (?1, ?2, ?3)",
-            params![id, norm, composition],
+            "INSERT INTO brands_fts (rowid, brand_name_norm, canonical_salt_key) VALUES (?1, ?2, ?3)",
+            params![id, norm, canonical_salt(composition)],
         )
         .unwrap();
     }

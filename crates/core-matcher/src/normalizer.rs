@@ -2,8 +2,12 @@
 
 /// Pharmacopoeia and formulation filler that must not affect a salt join.
 const NOISE: &[&str] = &["ip", "bp", "usp", "eq", "to", "equivalent", "anhydrous"];
-/// Kept strictly separate from the salt in the join key.
-const RELEASE_TOKENS: &[&str] = &["ir", "sr", "er", "xr", "cr", "dt", "md"];
+/// Kept strictly separate from the salt in the join key. Extended for the
+/// Kaggle dataset, whose brand and pack labels carry PR/MR/XL/OD markers.
+/// Order matters: the first marker found wins.
+const RELEASE_TOKENS: &[&str] = &[
+    "sr", "er", "xr", "cr", "xl", "pr", "mr", "dt", "md", "od", "tr", "la", "ir",
+];
 
 fn clean_text(input: &str) -> String {
     let mut out = String::new();
@@ -98,16 +102,20 @@ pub fn canonical_salt(input: &str) -> String {
     parts.join("+")
 }
 
-/// The release type never enters the salt key; it is a separate join column.
-pub fn release_type(input: &str) -> String {
+/// The release marker the strip actually states, if any. Lets the resolver
+/// treat "Pan-D" (no marker printed) differently from "Glycomet 500 SR".
+pub fn release_marker(input: &str) -> Option<String> {
     for word in clean_text(input).split_whitespace() {
-        for token in RELEASE_TOKENS {
-            if word == *token {
-                return token.to_uppercase();
-            }
+        if let Some(token) = RELEASE_TOKENS.iter().find(|token| **token == word) {
+            return Some(token.to_uppercase());
         }
     }
-    "IR".to_string()
+    None
+}
+
+/// The release type never enters the salt key; it is a separate join column.
+pub fn release_type(input: &str) -> String {
+    release_marker(input).unwrap_or_else(|| "IR".to_string())
 }
 
 pub fn join_key(salt_key: &str, release: &str) -> String {

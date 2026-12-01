@@ -6,13 +6,24 @@ use std::collections::HashSet;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::models::{GenericMatch, Medicine, ResolutionStatus, ScanResult, StripExtraction};
-use crate::normalizer::{canonical_salt, compact_brand, join_key, normalize_brand, release_type};
+use crate::normalizer::{
+    canonical_salt, compact_brand, join_key, normalize_brand, release_marker, release_type,
+};
 use crate::Result;
 
 /// Schema shared by db-builder and the resolver. FTS rowids equal brands.id.
+///
+/// The FTS index is external-content so the brand and salt text is not stored
+/// twice in the 253k-row database. `trigram` is deliberate: it matches any
+/// substring of 3+ chars (`comet` finds `glycomet`, `lma` finds `telma`), which
+/// `unicode61` cannot do and the LASA/cut-strip tests depend on. `detail` must
+/// stay at its default: the trigram tokenizer rewrites any 4+ char query token
+/// into an internal phrase, and `detail='none'` rejects those outright.
 pub fn init_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "DROP TABLE IF EXISTS brands_fts;
+         DROP INDEX IF EXISTS idx_brands_salt;
+         DROP INDEX IF EXISTS idx_generics_salt;
          CREATE TABLE IF NOT EXISTS brands (
             id INTEGER PRIMARY KEY,
             brand_name TEXT NOT NULL,
@@ -26,10 +37,12 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             dosage_form TEXT,
             therapeutic_class TEXT,
             plain_category TEXT,
-            common_use_en TEXT
+            common_use_en TEXT,
+            drug_category TEXT,
+            is_discontinued INTEGER NOT NULL DEFAULT 0
          );
-         CREATE VIRTUAL TABLE brands_fts USING fts5(brand_name_norm, raw_composition,
-             content='brands', content_rowid='id', tokenize='trigram', detail='none');
+         CREATE VIRTUAL TABLE brands_fts USING fts5(brand_name_norm, canonical_salt_key,
+             content='brands', content_rowid='id', tokenize='trigram');
          CREATE TABLE IF NOT EXISTS janaushadhi_generics (
             drug_code TEXT PRIMARY KEY,
             generic_name TEXT,
@@ -39,8 +52,10 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             unit_size TEXT,
             mrp_inr REAL
          );
-         CREATE INDEX IF NOT EXISTS idx_brands_salt ON brands(canonical_salt_key, release_type);
-         CREATE INDEX IF NOT EXISTS idx_generics_salt ON janaushadhi_generics(canonical_salt_key, release_type);",
+         CREATE INDEX IF NOT EXISTS idx_brands_name_norm ON brands(brand_name_norm);
+         CREATE INDEX IF NOT EXISTS idx_brands_salt_release ON brands(canonical_salt_key, release_type);
+         CREATE INDEX IF NOT EXISTS idx_generics_salt_release
+             ON janaushadhi_generics(canonical_salt_key, release_type);",
     )?;
     Ok(())
 }
@@ -50,7 +65,8 @@ fn row_to_medicine(row: &Row<'_>) -> rusqlite::Result<Medicine> {
         id: row.get(0)?,
         brand_name: row.get(1)?,
         manufacturer: row.get(2)?,
-        price_inr: row.get(3)?,
+        // Stored NULL when the source has no parseable MRP.
+        price_inr: row.get::<_, Option<f64>>(3)?.unwrap_or(0.0),
         pack_size: row.get(4)?,
         canonical_salt_key: row.get(5)?,
         raw_composition: row.get(6)?,
@@ -86,6 +102,36 @@ fn generic_for(conn: &Connection, salt_key: &str, release: &str) -> Result<Optio
     Ok(found)
 }
 
+/// Upper bound on the candidate pool handed to the Rust scorer. At 253k rows
+/// the shortlist must stay tiny so resolution fits in a phone frame budget.
+const STAGE_CAP: usize = 150;
+
+/// Words that match most of a 253k-row table and only blur the shortlist.
+const RECALL_STOPWORDS: &[&str] = &[
+    "tablet", "tablets", "capsule", "capsules", "syrup", "syrups", "injection", "injections",
+    "drop", "drops", "suspension", "solution", "cream", "gel", "ointment", "lotion", "powder",
+    "sachet", "spray", "strip", "strips", "bottle", "pack", "tube", "oral", "mg", "ml",
+];
+
+/// Run one recall query and append unseen ids, preserving query order.
+fn push_ids(
+    conn: &Connection,
+    sql: &str,
+    params: &[&dyn rusqlite::ToSql],
+    seen: &mut HashSet<i64>,
+    ranked: &mut Vec<i64>,
+) {
+    if let Ok(mut stmt) = conn.prepare(sql) {
+        if let Ok(rows) = stmt.query_map(params, |row| row.get::<_, i64>(0)) {
+            for id in rows.flatten() {
+                if seen.insert(id) {
+                    ranked.push(id);
+                }
+            }
+        }
+    }
+}
+
 /// SQLite-only candidate recall. Trigram FTS matches substrings of 3+ chars
 /// anywhere in the brand or composition ("comet" finds "glycomet"). Sparse
 /// hits fall back to a bounded LIKE on 3+ char tokens plus the salt key.
@@ -103,35 +149,84 @@ pub fn candidate_ids(conn: &Connection, brand: &str, composition: &str) -> Vec<i
     }
 
     let salt_key = canonical_salt(composition);
-    let release = release_type(if composition.trim().is_empty() {
-        brand
-    } else {
-        composition
-    });
+    let release = release_type(&format!("{brand} {composition}"));
+    let brand_norm = normalize_brand(brand);
+    let comp_norm = normalize_brand(composition);
     let mut ranked: Vec<i64> = Vec::new();
     let mut seen: HashSet<i64> = HashSet::new();
 
-    let phrases: Vec<String> = tokens
-        .iter()
-        .filter(|t| t.chars().count() >= 3)
-        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+    // Precision first: exact brand text, an index range scan for prefixes, then
+    // the exact salt+release join that cut strips and back-side-only photos
+    // rely on. These are index lookups, so broad recall must never push them
+    // out of the capped pool.
+    if !brand_norm.is_empty() {
+        push_ids(
+            conn,
+            "SELECT id FROM brands WHERE brand_name_norm = ?1 LIMIT 20",
+            params![brand_norm],
+            &mut seen,
+            &mut ranked,
+        );
+        let prefix_end = format!("{}\u{10ffff}", brand_norm);
+        push_ids(
+            conn,
+            "SELECT id FROM brands WHERE brand_name_norm >= ?1 AND brand_name_norm < ?2 \
+             ORDER BY length(brand_name_norm) LIMIT 40",
+            params![brand_norm, prefix_end],
+            &mut seen,
+            &mut ranked,
+        );
+    }
+    if !salt_key.is_empty() {
+        push_ids(
+            conn,
+            "SELECT id FROM brands WHERE canonical_salt_key = ?1 AND release_type = ?2 LIMIT 40",
+            params![salt_key, release.to_uppercase()],
+            &mut seen,
+            &mut ranked,
+        );
+    }
+
+    // Then trigram breadth for cut strips and typos: one cheap query per
+    // selective token, brand tokens first. Ordering by bm25 over an OR of
+    // composition words costs 30-100 ms at 253k rows, while an unordered
+    // per-token probe costs under 1 ms and the Rust scorer ranks the merged
+    // shortlist anyway. Form words ("tablet", "syrup") are dropped: they match
+    // most of the table and only add noise to the pool.
+    let mut recall_tokens: Vec<String> = Vec::new();
+    let brand_tokens: Vec<&str> = brand_norm
+        .split_whitespace()
+        .filter(|t| t.chars().count() >= 3 && !RECALL_STOPWORDS.contains(t))
         .collect();
-    if !phrases.is_empty() {
-        let sql = "SELECT rowid FROM brands_fts WHERE brands_fts MATCH ?1 ORDER BY bm25(brands_fts)";
-        if let Ok(mut stmt) = conn.prepare(sql) {
-            if let Ok(rows) =
-                stmt.query_map(params![phrases.join(" OR ")], |row| row.get::<_, i64>(0))
-            {
-                for id in rows.flatten() {
-                    if seen.insert(id) {
-                        ranked.push(id);
-                    }
-                }
+    recall_tokens.extend(brand_tokens.iter().map(|t| (*t).to_string()));
+    if recall_tokens.len() < 2 {
+        // Composition only helps when the brand text is cut or unreadable.
+        for token in comp_norm
+            .split_whitespace()
+            .filter(|t| t.chars().count() >= 3 && !RECALL_STOPWORDS.contains(t))
+        {
+            if !recall_tokens.iter().any(|t| t == token) {
+                recall_tokens.push(token.to_string());
             }
         }
     }
+    for token in &recall_tokens {
+        let phrase = format!("\"{}\"", token.replace('"', "\"\""));
+        push_ids(
+            conn,
+            "SELECT rowid FROM brands_fts WHERE brands_fts MATCH ?1 LIMIT 60",
+            params![phrase],
+            &mut seen,
+            &mut ranked,
+        );
+        if ranked.len() >= STAGE_CAP {
+            break;
+        }
+    }
 
-    if ranked.len() < 5 {
+    // Last resort: a substring scan only when the trigram index found nothing
+    // at all, so a 253k-row table is never LIKE-scanned on the hot path.
+    if ranked.is_empty() {
         let mut clauses: Vec<&str> = Vec::new();
         let mut values: Vec<String> = Vec::new();
         for token in tokens.iter().filter(|t| t.chars().count() >= 3) {
@@ -161,7 +256,7 @@ pub fn candidate_ids(conn: &Connection, brand: &str, composition: &str) -> Vec<i
         }
     }
 
-    ranked.truncate(200);
+    ranked.truncate(STAGE_CAP);
     ranked
 }
 
@@ -183,17 +278,50 @@ fn token_set_score(a: &str, b: &str) -> f64 {
 
 /// Exact > contained fragment > capped fuzzy. The cap keeps a real substring
 /// hit ahead of a near-miss sibling such as Glycomet-GP 1 vs Glycomet-GP 2.
+/// Form and release words that carry no brand identity. "Pan-D Capsule PR" and
+/// a strip reading "Pan-D" must compare equal, otherwise a 253k-row table lets
+/// "Panda Dsr" or "Astrapan-D" outrank the real strip.
+const BRAND_STOPWORDS: &[&str] = &[
+    "tablet", "tablets", "capsule", "capsules", "syrup", "syrups", "injection", "injections",
+    "drop", "drops", "suspension", "solution", "cream", "gel", "ointment", "lotion", "powder",
+    "sachet", "spray", "strip", "strips", "sr", "er", "xr", "cr", "xl", "pr", "mr", "dt", "md",
+    "od", "tr", "la", "ir",
+];
+
+/// Brand text without dosage form or release noise, compacted.
+fn brand_core(text: &str) -> String {
+    let normalized = normalize_brand(text);
+    let core: Vec<&str> = normalized
+        .split_whitespace()
+        .filter(|token| !BRAND_STOPWORDS.contains(token))
+        .collect();
+    if core.is_empty() {
+        compact_brand(text)
+    } else {
+        core.join("")
+    }
+}
+
 fn brand_similarity(query: &str, candidate: &str) -> f64 {
-    let q = compact_brand(query);
-    let c = compact_brand(candidate);
+    let q = brand_core(query);
+    let c = brand_core(candidate);
     if q.is_empty() || c.is_empty() {
         return 0.0;
     }
     if q == c {
         return 1.0;
     }
+    // A brand that *starts* with the read text is a far better match than one
+    // that merely embeds it somewhere: "Pan-D" must beat "Astrapan-D", and
+    // "dolo 650" must beat "Aeldolo 650mg", at 253k rows.
+    let longer = c.chars().count().max(q.chars().count()) as f64;
+    let shorter = c.chars().count().min(q.chars().count()) as f64;
+    let tightness = shorter / longer;
+    if c.starts_with(&q) || q.starts_with(&c) {
+        return 0.90 + 0.08 * tightness;
+    }
     if c.contains(&q) || q.contains(&c) {
-        return 0.95;
+        return 0.72 + 0.18 * tightness;
     }
     (strsim::jaro_winkler(&q, &c).max(token_set_score(query, candidate)) * 0.80).min(0.80)
 }
@@ -298,11 +426,12 @@ pub fn resolve(conn: &Connection, extractions: &[StripExtraction]) -> Result<Sca
     }
 
     let salt_key = canonical_salt(&composition_text);
-    let release = release_type(if composition_text.is_empty() {
-        &brand_text
-    } else {
-        &composition_text
-    });
+    // The marker is often printed on the brand ("Glycomet 500 SR") while the
+    // composition simply says "Metformin 500mg", so both texts are read.
+    let release_text = format!("{brand_text} {composition_text}");
+    let release = release_type(&release_text);
+    // Whether the photo actually stated SR/PR/... or we defaulted to IR.
+    let explicit_release = release_marker(&release_text).is_some();
 
     let ids = candidate_ids(conn, &brand_text, &composition_text);
     if ids.is_empty() {
@@ -328,12 +457,15 @@ pub fn resolve(conn: &Connection, extractions: &[StripExtraction]) -> Result<Sca
     for candidate in &mut candidates {
         let brand = brand_similarity(&brand_text, &candidate.brand_name);
         let salt = salt_similarity(&salt_key, &candidate.canonical_salt_key);
-        let strength_release = if salt_key.is_empty() {
-            0.0
-        } else if release == candidate.release_type {
+        // A marker the strip never printed must not veto a correct brand
+        // ("Pan-D" is stocked as "Capsule PR"), but an explicit mismatch such
+        // as "500 SR" vs a plain tablet still has to lose.
+        let strength_release = if release == candidate.release_type {
             1.0
-        } else {
+        } else if explicit_release {
             0.0
+        } else {
+            0.35
         };
         candidate.score = 0.55 * brand + 0.35 * salt + 0.10 * strength_release;
     }
@@ -374,10 +506,18 @@ pub fn resolve(conn: &Connection, extractions: &[StripExtraction]) -> Result<Sca
         });
     }
 
-    if let (Some(top), Some(runner_up)) = (candidates.first(), candidates.get(1)) {
-        if (top.score - runner_up.score).abs() < 0.12
-            && top.canonical_salt_key != runner_up.canonical_salt_key
-        {
+    // Compare against the best candidate carrying a *different* salt, so two
+    // pack sizes of the same medicine never hide a real LASA pair.
+    let competitor = candidates.first().and_then(|top| {
+        candidates
+            .iter()
+            .skip(1)
+            .find(|candidate| candidate.canonical_salt_key != top.canonical_salt_key)
+    });
+    if let (Some(top), Some(runner_up)) = (candidates.first(), competitor) {
+        // Relative gap: a brand-only read tops out around 0.65, so an absolute
+        // 0.12 window would flag every 500/850 strength sibling.
+        if (top.score - runner_up.score) / top.score.max(0.01) < 0.12 {
             return Ok(ScanResult {
                 status: ResolutionStatus::FlipStripRequired {
                     candidates: vec![top.clone(), runner_up.clone()],

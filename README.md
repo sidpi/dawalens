@@ -11,7 +11,7 @@ is only used to *read the print*, never to invent a medicine.
 | Layer | Where | What it does |
 | --- | --- | --- |
 | Recognition | `crates/core-matcher/src/providers/` | One `VisionProvider` trait, two implementations: **Gemini** (`gemini-3.5-flash-lite`, Google AI Studio) and **OpenCode Zen** (OpenAI-compatible chat completions, free vision models). `ProviderRouter` owns the route order, key skipping, `Retry-After` handling and failover. Any other OpenAI-compatible endpoint is the same client with a different `base_url`. |
-| Matching | `crates/core-matcher/src/{normalizer,resolver}.rs`, SQLite | Brands + Janaushadhi generics in one SQLite file. `brands_fts` is an external-content **FTS5 trigram** index, so a cut or missing prefix still recalls (`comet GP 2` → `Glycomet-GP 2`). Recall is trigram + `LIKE`; the ranking is deterministic: 0.55 brand, 0.35 canonical salt, 0.10 strength/release. |
+| Matching | `crates/core-matcher/src/{normalizer,resolver}.rs`, SQLite | 252k brands + Janaushadhi generics in one SQLite file. `brands_fts` is an external-content **FTS5 trigram** index (`detail` left at its default — the trigram tokenizer turns 4+ char terms into internal phrases, so `detail='none'` silently rejects every real query). Recall runs precision-first index lookups (exact brand, prefix range, exact salt+release) and then one cheap per-token trigram probe, capped at 150 candidates; ranking is deterministic: 0.55 brand (form/release words stripped), 0.35 canonical salt, 0.10 strength/release. |
 | Safety gates | `resolver.rs` | The model's transcription is never trusted blindly. An ambiguous fragment returns `FlipStripRequired` (photograph the other side), a blurry/cut/low-confidence read returns `RetakeRequired`. A generic is only offered on an **exact** canonical-salt **and** release join — `SR` never joins to an `IR` generic. |
 | App | `src/` (React 19), `src-tauri/` (Tauri v2), `src-tauri/gen/android/.../CameraCaptureActivity.kt` | Elderly-first portrait UI (18–20 px body, 48 px+ targets), in-app CameraX capture with a torch toggle, offline search, provider settings drawer, read-aloud. |
 
@@ -21,23 +21,77 @@ purpose.
 
 ---
 
-## 2. Rebuilding `medicines.db`
+## 2. Building `medicines.db` (253k Indian medicines)
+
+`db-builder` auto-detects column names, so one binary ingests the Kaggle A-Z export, the
+usage/side-effects export and the hand-written sample CSVs.
 
 ```bash
-cargo run -p db-builder -- \
-  --brands data/sample_50_indian_medicines.csv \
-  --generics data/sample_janaushadhi.csv \
-  --out src-tauri/resources/medicines.db
+# 1. Download the two public Kaggle exports (no account/token needed)
+mkdir -p data/raw/kaggle_az_india data/raw/kaggle_all_india
+curl -L -o data/raw/kaggle_az_india/az.zip \
+  https://www.kaggle.com/api/v1/datasets/download/shudhanshusingh/az-medicine-dataset-of-india
+curl -L -o data/raw/kaggle_all_india/uses.zip \
+  https://www.kaggle.com/api/v1/datasets/download/mohamedshuhaib/healtcare-dataset
+(cd data/raw/kaggle_az_india && unzip -oq az.zip)
+(cd data/raw/kaggle_all_india && unzip -oq uses.zip)
+
+# 2. Build + compress (release build: ~16 s for 253,973 rows)
+cargo run --release -p db-builder -- --compress
 ```
 
-* For the full Kaggle *Indian Medicine Dataset*, pass it as `--brands`; it must keep the same
-  column names (`brand_name, manufacturer, price_inr, pack_size, raw_composition,
-  release_type, dosage_form, therapeutic_class, plain_category, common_use_en`).
-  `--generics` takes the PMBJP Janaushadhi CSV.
-* The database ships **inside** the APK, so after rebuilding it bump
-  `src-tauri/resources/db_version.txt` — the app re-seeds its copy on the next launch.
-* Same file is used by the benchmark CLI (`--db`), so benchmarks and the phone see identical
-  data.
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--brands` | `data/raw/kaggle_az_india` | CSV file(s) or directories; provides name, composition, price, pack, manufacturer, type, discontinued |
+| `--uses` | `data/raw/kaggle_all_india` | Optional CSV(s) joined by medicine name for `use0..use4` + `Therapeutic Class` |
+| `--generics` | `data/sample_janaushadhi.csv` | PMBJP Janaushadhi CSV |
+| `--out` | `src-tauri/resources/medicines.db` | Output database |
+| `--version-label` | `v3-kaggle-253k` | Written to `src-tauri/resources/db_version.txt` |
+| `--category` | `all` | `allopathy` excludes Homeopathy/Ayurveda rows |
+| `--compress` | off | Also write `medicines.db.zst` (embedded in the APK) |
+| `--limit` | — | Stop after N rows, for smoke tests |
+
+Measured on this machine with both exports:
+
+| | |
+| --- | --- |
+| rows read / inserted | 253,973 → 252,660 (1,313 exact duplicates dropped) |
+| uses enrichment | 225,910 rows |
+| `medicines.db` | 119.4 MB |
+| `medicines.db.zst` | 25.2 MB (this is what ships) |
+| build time | ~16 s ingest + ~8 s zstd level 12 |
+| resolver latency | 0.93–1.47 ms per scan (release build, gate strips) |
+
+Pipeline: detected columns → price cleanup (`₹`, `Rs.`, commas, `NA` → `NULL`) →
+`core_matcher::normalizer` for `canonical_salt_key` / `brand_name_norm` / `release_type`
+(`SR ER XR CR XL PR MR DT MD OD`, default `IR`) → rule-based `plain_category` → ≤160-char
+`common_use_en` → dedupe on `(brand, salt, release, pack)` preferring available + priced rows →
+one transaction with `synchronous=OFF` / `journal_mode=MEMORY` → single
+`brands_fts` rebuild → `optimize` + `VACUUM`.
+
+The badge classifier is a fixed salt-keyword table (metformin → `Sugar (Diabetes)`, telmisartan
+→ `Blood Pressure (BP)`, aspirin/clopidogrel → `Heart / Blood Thinner`, atorvastatin →
+`Cholesterol`, paracetamol/nimesulide → `Fever / Pain`, pantoprazole/domperidone →
+`Acidity / Gas`, levothyroxine → `Thyroid`, cetirizine/montelukast → `Allergy / Cold`,
+amoxicillin/azithromycin → `Antibiotic (Infection)`, calcium/vitamin → `Vitamin / Supplement`),
+then the dataset's `use` text, then `Therapeutic Class`, else `General Medicine`. Zero LLM calls.
+
+Mobile: the app compares the bundled `db_version.txt` with the phone's copy and re-seeds when
+they differ. If `resources/medicines.db.zst` exists, `build.rs` embeds the compressed seed and
+the app streams it out with pure-Rust `ruzstd` to `medicines.db.tmp`, then renames atomically.
+Keep the raw `.db` **and** the `.zst`: the builder needs the raw one, the APK needs the `.zst`.
+
+Sample data still works for tests:
+
+```bash
+cargo run --release -p db-builder -- \
+  --brands data/sample_50_indian_medicines.csv \
+  --uses /nonexistent \
+  --generics data/sample_janaushadhi.csv \
+  --out data/medicines.db --db-version-out data/db_version.txt --version-label test
+```
+
+Same file is used by the benchmark CLI (`--db`), so benchmarks and the phone see identical data.
 
 ---
 
@@ -209,3 +263,31 @@ cargo check --workspace
 cargo tree | grep -i openssl     # must be empty: rustls-tls + rusqlite bundled
 npm run build
 ```
+
+### 7.1 Ingestion gate (real 253k database)
+
+`crates/core-matcher/tests/mobile_db.rs` runs against `src-tauri/resources/medicines.db` and
+skips itself when that file has not been built. It asserts, per strip, that the row resolves,
+the salt key matches the runtime normalizer, the badge and purpose are filled, and the lookup
+fits a phone frame budget:
+
+| Strip | Expected | Release | Badge |
+| --- | --- | --- | --- |
+| `Sumo Tablet` | Nimesulide 100mg + Paracetamol 325mg | IR | Fever / Pain |
+| `Dolo 650` | Paracetamol 650mg | IR | Fever / Pain |
+| `Telma 40` | Telmisartan 40mg | IR | Blood Pressure (BP) |
+| `Telma 80-H` | Hydrochlorothiazide 12.5mg + Telmisartan 80mg | IR | Blood Pressure (BP) |
+| `Glycomet 500 SR` | Metformin 500mg | **SR** | Sugar (Diabetes) |
+| `Pan 40` | Pantoprazole 40mg | IR | Acidity / Gas |
+| `Pan-D` | Domperidone 30mg + Pantoprazole 40mg | **PR** | Acidity / Gas |
+
+```bash
+# behavioural gate + trigram recall + latency (debug prints timings)
+cargo test -p core-matcher --test mobile_db -- --nocapture
+
+# the numbers quoted above are release numbers
+cargo test --release -p core-matcher --test mobile_db -- --nocapture
+```
+
+Note: this Kaggle export has no `Telma-H`; its HCTZ partner is `Telma 80-H Tablet`, and a bare
+`Telma` read still triggers `FlipStripRequired` between the 20/40/80/80-H strengths.
