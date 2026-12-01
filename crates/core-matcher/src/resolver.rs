@@ -222,6 +222,10 @@ fn retake(tip: &str) -> ScanResult {
         },
         plain_category: None,
         purpose_en: None,
+        explanation_localized: None,
+        provider_used: String::new(),
+        model_used: String::new(),
+        fallback_attempts: 0,
     }
 }
 
@@ -286,6 +290,10 @@ pub fn resolve(conn: &Connection, extractions: &[StripExtraction]) -> Result<Sca
             },
             plain_category: None,
             purpose_en: None,
+            explanation_localized: None,
+            provider_used: String::new(),
+            model_used: String::new(),
+            fallback_attempts: 0,
         });
     }
 
@@ -359,6 +367,10 @@ pub fn resolve(conn: &Connection, extractions: &[StripExtraction]) -> Result<Sca
             },
             plain_category: category,
             purpose_en: purpose,
+            explanation_localized: None,
+            provider_used: String::new(),
+            model_used: String::new(),
+            fallback_attempts: 0,
         });
     }
 
@@ -376,6 +388,10 @@ pub fn resolve(conn: &Connection, extractions: &[StripExtraction]) -> Result<Sca
                 },
                 plain_category: None,
                 purpose_en: None,
+                explanation_localized: None,
+                provider_used: String::new(),
+                model_used: String::new(),
+                fallback_attempts: 0,
             });
         }
     }
@@ -391,6 +407,10 @@ pub fn resolve(conn: &Connection, extractions: &[StripExtraction]) -> Result<Sca
                 },
                 plain_category: Some(m.plain_category),
                 purpose_en: Some(m.common_use_en),
+                explanation_localized: None,
+                provider_used: String::new(),
+                model_used: String::new(),
+                fallback_attempts: 0,
             })
         }
         None => Ok(retake(

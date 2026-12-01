@@ -1,15 +1,39 @@
+pub mod image_prep;
 pub mod models;
 pub mod normalizer;
+pub mod pipeline;
+pub mod providers;
 pub mod resolver;
 
 pub use models::{GenericMatch, Medicine, ResolutionStatus, ScanResult, StripExtraction};
+pub use providers::{
+    LocalizedSummary, ProviderError, ProviderKind, ProviderRouter, RouterConfig, VisionProvider,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum DawaError {
     #[error("database error: {0}")]
     Db(#[from] rusqlite::Error),
+    #[error("image error: {0}")]
+    Image(#[from] image::ImageError),
+    #[error("http error: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("Gemini request failed: {0}")]
+    Gemini(String),
+    #[error("rate limited by provider; retry after {retry_after_secs}s")]
+    RateLimited { retry_after_secs: u64 },
+    #[error("unsupported language: {0}")]
+    UnsupportedLanguage(String),
+    #[error("no vision provider configured")]
+    NoProviderConfigured,
+    #[error("all providers rejected credentials: {0}")]
+    AuthFailed(String),
+    #[error("all providers exhausted: {0}")]
+    ProviderExhausted(String),
 }
 
+/// Public error name for the mobile-facing pipeline.
+pub type MatcherError = DawaError;
 pub type Result<T> = std::result::Result<T, DawaError>;
 
 #[cfg(test)]
@@ -82,6 +106,7 @@ mod tests {
             composition_text: composition.map(str::to_string),
             quality_issue: "none".to_string(),
             confidence: 0.95,
+            is_cut_or_partial: false,
         }
     }
 

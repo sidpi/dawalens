@@ -8,6 +8,9 @@ pub struct StripExtraction {
     /// "none" when the photo is clean; otherwise e.g. "blur", "glare", "cut_off".
     pub quality_issue: String,
     pub confidence: f64,
+    /// True when foil glare or a scissor cut hides part of the printed text.
+    #[serde(default)]
+    pub is_cut_or_partial: bool,
 }
 
 /// A brand row returned as a match candidate or as the verified medicine.
@@ -56,4 +59,9 @@ pub struct ScanResult {
     pub status: ResolutionStatus,
     pub plain_category: Option<String>,
     pub purpose_en: Option<String>,
+    /// Plain-language purpose in the user's language; None until translated.
+    pub explanation_localized: Option<String>,
+    pub provider_used: String,
+    pub model_used: String,
+    pub fallback_attempts: u8,
 }
