@@ -1,0 +1,12 @@
+[package]
+name = "db-builder"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+core-matcher = { path = "../core-matcher" }
+rusqlite.workspace = true
+serde.workspace = true
+csv.workspace = true
+clap.workspace = true
+thiserror.workspace = true

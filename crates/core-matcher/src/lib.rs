@@ -1,0 +1,221 @@
+pub mod models;
+pub mod normalizer;
+pub mod resolver;
+
+pub use models::{GenericMatch, Medicine, ResolutionStatus, ScanResult, StripExtraction};
+
+#[derive(Debug, thiserror::Error)]
+pub enum DawaError {
+    #[error("database error: {0}")]
+    Db(#[from] rusqlite::Error),
+}
+
+pub type Result<T> = std::result::Result<T, DawaError>;
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::{params, Connection};
+
+    use super::normalizer::{canonical_salt, release_type};
+    use super::resolver::{candidate_ids, init_schema, resolve};
+    use super::{ResolutionStatus, StripExtraction};
+
+    fn seed_brand(
+        conn: &Connection,
+        id: i64,
+        brand: &str,
+        composition: &str,
+        category: &str,
+        purpose: &str,
+    ) {
+        let norm = super::normalizer::normalize_brand(brand);
+        conn.execute(
+            "INSERT INTO brands (id, brand_name, brand_name_norm, manufacturer, price_inr,
+             pack_size, canonical_salt_key, raw_composition, release_type, dosage_form,
+             therapeutic_class, plain_category, common_use_en)
+             VALUES (?1, ?2, ?3, 'Test', 10.0, '10', ?4, ?5, ?6, 'Tablet', 'Test', ?7, ?8)",
+            params![
+                id,
+                brand,
+                norm,
+                canonical_salt(composition),
+                composition,
+                release_type(composition),
+                category,
+                purpose
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO brands_fts (rowid, brand_name_norm, raw_composition) VALUES (?1, ?2, ?3)",
+            params![id, norm, composition],
+        )
+        .unwrap();
+    }
+
+    fn seed_generic(conn: &Connection, code: &str, name: &str, composition: &str, release: &str) {
+        conn.execute(
+            "INSERT INTO janaushadhi_generics (drug_code, generic_name, canonical_salt_key,
+             release_type, dosage_form, unit_size, mrp_inr) VALUES (?1, ?2, ?3, ?4, 'Tablet', '10', 5.0)",
+            params![code, name, canonical_salt(composition), release.to_uppercase()],
+        )
+        .unwrap();
+    }
+
+    fn test_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        seed_brand(&conn, 1, "Telma 40", "Telmisartan 40mg", "Blood Pressure (BP)", "High blood pressure");
+        seed_brand(&conn, 2, "Telma-H", "Telmisartan 40mg + Hydrochlorothiazide 12.5mg", "Blood Pressure (BP)", "High blood pressure");
+        seed_brand(&conn, 3, "Glycomet 500 SR", "Metformin HCl 500mg SR", "Sugar (Diabetes)", "Blood sugar");
+        seed_brand(&conn, 4, "Glycomet-GP 1", "Metformin HCl 500mg + Glimepiride 1mg SR", "Sugar (Diabetes)", "Blood sugar");
+        seed_brand(&conn, 5, "Glycomet-GP 2", "Metformin HCl 500mg + Glimepiride 2mg SR", "Sugar (Diabetes)", "Blood sugar");
+        seed_brand(&conn, 6, "Calpol 500", "Paracetamol 500mg", "Fever / Pain", "Fever or body pain");
+        seed_generic(&conn, "G001", "Metformin", "Metformin HCl 500mg", "IR");
+        seed_generic(&conn, "G002", "Paracetamol", "Paracetamol 500mg", "IR");
+        conn
+    }
+
+    fn extraction(brand: Option<&str>, composition: Option<&str>) -> StripExtraction {
+        StripExtraction {
+            brand_text: brand.map(str::to_string),
+            composition_text: composition.map(str::to_string),
+            quality_issue: "none".to_string(),
+            confidence: 0.95,
+        }
+    }
+
+    #[test]
+    fn salt_order_does_not_change_the_key() {
+        let left = canonical_salt("Paracetamol 325mg + Ibuprofen 400mg");
+        let right = canonical_salt("Ibuprofen 400mg + Paracetamol 325mg");
+        assert_eq!(left, right);
+        assert_eq!(left, "ibuprofen400mg+paracetamol325mg");
+    }
+
+    #[test]
+    fn sr_brand_never_takes_an_ir_generic() {
+        let conn = test_db();
+        let result = resolve(
+            &conn,
+            &[extraction(
+                Some("Glycomet 500 SR"),
+                Some("Metformin HCl 500mg SR"),
+            )],
+        )
+        .unwrap();
+        match result.status {
+            ResolutionStatus::Verified {
+                medicine,
+                generic_alternative,
+            } => {
+                assert_eq!(medicine.unwrap().brand_name, "Glycomet 500 SR");
+                assert!(generic_alternative.is_none(), "SR must not join to an IR generic");
+            }
+            other => panic!("expected Verified, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn cut_fragment_resolves_to_glycomet_gp_2() {
+        let conn = test_db();
+        let result = resolve(&conn, &[extraction(Some("comet GP 2"), None)]).unwrap();
+        match result.status {
+            ResolutionStatus::Verified { medicine, .. } => {
+                assert_eq!(medicine.unwrap().brand_name, "Glycomet-GP 2");
+            }
+            other => panic!("expected Verified, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn ambiguous_telma_fragment_demands_the_other_side() {
+        let conn = test_db();
+        let result = resolve(&conn, &[extraction(Some("Telma"), None)]).unwrap();
+        match result.status {
+            ResolutionStatus::FlipStripRequired { candidates, prompt } => {
+                assert_eq!(candidates.len(), 2);
+                assert_ne!(candidates[0].canonical_salt_key, candidates[1].canonical_salt_key);
+                assert!(prompt.contains("Telma"));
+            }
+            other => panic!("expected FlipStripRequired, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn back_side_only_salt_resolves_without_a_brand() {
+        let conn = test_db();
+        let result = resolve(&conn, &[extraction(None, Some("Paracetamol 500mg"))]).unwrap();
+        match result.status {
+            ResolutionStatus::Verified {
+                medicine,
+                generic_alternative,
+            } => {
+                assert_eq!(medicine.unwrap().brand_name, "Calpol 500");
+                assert_eq!(generic_alternative.unwrap().drug_code, "G002");
+            }
+            other => panic!("expected Verified, got {:?}", other),
+        }
+        assert_eq!(result.plain_category.as_deref(), Some("Fever / Pain"));
+        assert_eq!(result.purpose_en.as_deref(), Some("Fever or body pain"));
+    }
+
+    #[test]
+    fn trigram_sqlite_recalls_cut_fragment_comet_gp_2() {
+        let conn = test_db();
+        let ids = candidate_ids(&conn, "comet GP 2", "");
+        assert!(
+            ids.contains(&5),
+            "SQLite recall should include Glycomet-GP 2, got {:?}",
+            ids
+        );
+        let result = resolve(&conn, &[extraction(Some("comet GP 2"), None)]).unwrap();
+        assert!(matches!(
+            result.status,
+            ResolutionStatus::Verified { medicine: Some(m), .. } if m.brand_name == "Glycomet-GP 2"
+        ));
+    }
+
+    #[test]
+    fn trigram_sqlite_recalls_missing_prefix_lma_h() {
+        let conn = test_db();
+        let ids = candidate_ids(&conn, "lma-H", "");
+        assert!(
+            ids.contains(&2),
+            "SQLite recall should include Telma-H, got {:?}",
+            ids
+        );
+        let result = resolve(&conn, &[extraction(Some("lma-H"), None)]).unwrap();
+        assert!(matches!(
+            result.status,
+            ResolutionStatus::Verified { medicine: Some(m), .. } if m.brand_name == "Telma-H"
+        ));
+    }
+
+    #[test]
+    fn trigram_sqlite_missing_prefix_and_suffix_flips() {
+        let conn = test_db();
+        let ids = candidate_ids(&conn, "lma", "");
+        assert!(ids.contains(&1) && ids.contains(&2), "got {:?}", ids);
+        let result = resolve(&conn, &[extraction(Some("lma"), None)]).unwrap();
+        match result.status {
+            ResolutionStatus::FlipStripRequired { candidates, .. } => {
+                let names: Vec<&str> = candidates.iter().map(|m| m.brand_name.as_str()).collect();
+                assert!(names.contains(&"Telma 40") && names.contains(&"Telma-H"));
+            }
+            other => panic!("expected FlipStripRequired, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn blurry_low_confidence_scan_asks_for_a_retake() {
+        let conn = test_db();
+        let mut scan = extraction(Some("Telma 40"), None);
+        scan.quality_issue = "cut_off".to_string();
+        scan.confidence = 0.40;
+        assert!(matches!(
+            resolve(&conn, &[scan]).unwrap().status,
+            ResolutionStatus::RetakeRequired { .. }
+        ));
+    }
+}

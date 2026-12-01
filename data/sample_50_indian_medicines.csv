@@ -1,0 +1,51 @@
+brand_name,manufacturer,price_inr,pack_size,raw_composition,release_type,dosage_form,therapeutic_class,plain_category,common_use_en
+Telma 40,Glenmark Pharmaceuticals,129.50,15 tablets,Telmisartan 40mg,IR,Tablet,Angiotensin receptor blocker,Blood Pressure (BP),High blood pressure
+Telma-H,Glenmark Pharmaceuticals,169.00,15 tablets,Telmisartan 40mg + Hydrochlorothiazide 12.5mg,IR,Tablet,Angiotensin receptor blocker + diuretic,Blood Pressure (BP),High blood pressure with fluid retention
+Telma 80,Glenmark Pharmaceuticals,218.00,15 tablets,Telmisartan 80mg,IR,Tablet,Angiotensin receptor blocker,Blood Pressure (BP),High blood pressure
+Amlong 5,Micro Labs,42.00,15 tablets,Amlodipine 5mg,IR,Tablet,Calcium channel blocker,Blood Pressure (BP),High blood pressure or chest pain
+Amlong 2.5,Micro Labs,26.00,15 tablets,Amlodipine 2.5mg,IR,Tablet,Calcium channel blocker,Blood Pressure (BP),High blood pressure starting dose
+Atorva 10,Zydus Cadila,88.00,15 tablets,Atorvastatin 10mg,IR,Tablet,Statin,Cholesterol,High cholesterol
+Atorva 20,Zydus Cadila,142.00,15 tablets,Atorvastatin 20mg,IR,Tablet,Statin,Cholesterol,High cholesterol
+Atorva 40,Zydus Cadila,228.00,15 tablets,Atorvastatin 40mg,IR,Tablet,Statin,Cholesterol,High cholesterol
+Rosuvas 10,Sun Pharmaceutical,124.00,10 tablets,Rosuvastatin 10mg,IR,Tablet,Statin,Cholesterol,High cholesterol
+Rosuvas 20,Sun Pharmaceutical,208.00,10 tablets,Rosuvastatin 20mg,IR,Tablet,Statin,Cholesterol,High cholesterol
+Dolo 650,Micro Labs,34.50,15 tablets,Paracetamol 650mg,IR,Tablet,Analgesic antipyretic,Fever / Pain,Fever or body pain
+Calpol 500,GlaxoSmithKline,24.00,15 tablets,Paracetamol 500mg,IR,Tablet,Analgesic antipyretic,Fever / Pain,Fever or body pain
+Crocin Advance 500,GlaxoSmithKline,31.00,15 tablets,Paracetamol 500mg,IR,Tablet,Analgesic antipyretic,Fever / Pain,Fever or body pain
+Combiflam,Sanofi India,68.00,15 tablets,Ibuprofen 400mg + Paracetamol 325mg,IR,Tablet,NSAID combination,Fever / Pain,Body pain inflammation or fever
+Brufen 400,Abbott India,79.00,15 tablets,Ibuprofen 400mg,IR,Tablet,NSAID,Fever / Pain,Pain and inflammation
+Voveran SR 75,Novartis India,118.00,10 tablets,Diclofenac Sodium 75mg,SR,Tablet,NSAID,Fever / Pain,Long lasting joint pain
+Pan 40,Alkem Laboratories,112.00,15 tablets,Pantoprazole 40mg,IR,Tablet,Proton pump inhibitor,Acidity / Gas,Acidity and heartburn
+Pan-D,Alkem Laboratories,149.00,15 tablets,Pantoprazole 40mg + Domperidone 10mg,IR,Tablet,Proton pump inhibitor + antiemetic,Acidity / Gas,Acidity with nausea or vomiting
+Pantocid 40,Sun Pharmaceutical,98.00,15 tablets,Pantoprazole 40mg,IR,Tablet,Proton pump inhibitor,Acidity / Gas,Acidity and heartburn
+Rabeca 20,Abbott India,105.00,10 tablets,Rabeprazole 20mg,IR,Tablet,Proton pump inhibitor,Acidity / Gas,Acidity and heartburn
+Rantac 150,Abbott India,32.00,15 tablets,Ranitidine 150mg,IR,Tablet,H2 blocker,Acidity / Gas,Acidity and heartburn
+Shelcal 500,Torrent Pharmaceuticals,135.00,15 tablets,Calcium Carbonate 500mg + Vitamin D3 250IU,IR,Tablet,Calcium supplement,Vitamin / Supplement,Weak bones and calcium deficiency
+Calcimax 500,Meyer Organics,148.00,15 tablets,Calcium Carbonate 500mg + Vitamin D3 250IU,IR,Tablet,Calcium supplement,Vitamin / Supplement,Weak bones and calcium deficiency
+Glycomet 500 SR,USV Private,78.00,20 tablets,Metformin HCl 500mg,SR,Tablet,Biguanide,Sugar (Diabetes),Type 2 blood sugar
+Glycomet-GP 1,USV Private,112.00,15 tablets,Metformin HCl 500mg + Glimepiride 1mg,SR,Tablet,Biguanide + sulfonylurea,Sugar (Diabetes),Type 2 blood sugar
+Glycomet-GP 2,USV Private,138.00,15 tablets,Metformin HCl 500mg + Glimepiride 2mg,SR,Tablet,Biguanide + sulfonylurea,Sugar (Diabetes),Type 2 blood sugar
+Gluconorm 500,Lupin,42.00,20 tablets,Metformin HCl 500mg,IR,Tablet,Biguanide,Sugar (Diabetes),Type 2 blood sugar
+Gluconorm-G1,Lupin,68.00,15 tablets,Metformin HCl 500mg + Glimepiride 1mg,IR,Tablet,Biguanide + sulfonylurea,Sugar (Diabetes),Type 2 blood sugar
+Thyronorm 50,Abbott India,178.00,120 tablets,Levothyroxine Sodium 50mcg,IR,Tablet,Thyroid hormone,Thyroid,Underactive thyroid
+Thyronorm 25,Abbott India,162.00,120 tablets,Levothyroxine Sodium 25mcg,IR,Tablet,Thyroid hormone,Thyroid,Underactive thyroid
+Ecosprin 75,USV Private,18.00,14 tablets,Aspirin 75mg,IR,Tablet,Antiplatelet,Heart / Blood Thinner,Prevents clots heart attack or stroke
+Ecosprin 325,USV Private,24.00,14 tablets,Aspirin 325mg,IR,Tablet,Antiplatelet,Heart / Blood Thinner,Prevents clots heart attack or stroke
+Ecosprin AV 75,USV Private,132.00,15 tablets,Aspirin 75mg + Atorvastatin 10mg,IR,Tablet,Antiplatelet + statin,Heart / Blood Thinner,Prevents clots and lowers cholesterol
+Augmentin 625 Duo,GlaxoSmithKline,224.00,10 tablets,Amoxicillin 500mg + Clavulanic Acid 125mg,IR,Tablet,Penicillin antibiotic,Antibiotic (Infection),Bacterial infection
+Amoxil 500,GlaxoSmithKline,92.00,15 tablets,Amoxicillin 500mg,IR,Tablet,Penicillin antibiotic,Antibiotic (Infection),Bacterial infection
+Azithral 500,Alembic Pharmaceuticals,168.00,5 tablets,Azithromycin 500mg,IR,Tablet,Macrolide antibiotic,Antibiotic (Infection),Bacterial infection
+Flagyl 400,Abbott India,38.00,15 tablets,Metronidazole 400mg,IR,Tablet,Antibiotic antiprotozoal,Antibiotic (Infection),Bacterial or parasitic infection
+Montair-LC,Cipla,186.00,10 tablets,Montelukast 10mg + Levocetirizine 5mg,IR,Tablet,Leukotriene antagonist + antihistamine,Allergy / Cold,Allergy cold and sneezing
+Montair 10,Cipla,128.00,10 tablets,Montelukast 10mg,IR,Tablet,Leukotriene antagonist,Allergy / Cold,Allergic rhinitis and asthma
+Allegra 120,Sanofi India,148.00,10 tablets,Fexofenadine 120mg,IR,Tablet,Antihistamine,Allergy / Cold,Allergy and sneezing
+Cetzine 10,Dr Reddys Laboratories,32.00,10 tablets,Cetirizine 10mg,IR,Tablet,Antihistamine,Allergy / Cold,Allergy and sneezing
+Sinarest,Central Pharmaceuticals,58.00,10 tablets,Paracetamol 500mg + Phenylephrine 10mg + Chlorpheniramine 2mg,IR,Tablet,Cold combination,Allergy / Cold,Cold blocked nose and sneezing
+Zincovit,Apex Laboratories,125.00,15 tablets,Multivitamin + Zinc 22mg,IR,Tablet,Multivitamin,Vitamin / Supplement,Daily vitamins and immunity
+Becosules,Cipla,42.00,20 capsules,Vitamin B Complex 100mg,IR,Capsule,Vitamin B complex,Vitamin / Supplement,Vitamin deficiency and mouth ulcers
+Limcee,Abbott India,28.00,15 tablets,Ascorbic Acid 500mg,IR,Tablet,Vitamin C,Vitamin / Supplement,Vitamin C deficiency and immunity
+Thyrox 50,Sun Pharmaceutical,62.00,50 tablets,Levothyroxine Sodium 50mcg,IR,Tablet,Thyroid hormone,Thyroid,Underactive thyroid
+Telmikind 40,Mankind Pharmaceuticals,72.00,10 tablets,Telmisartan 40mg,IR,Tablet,Angiotensin receptor blocker,Blood Pressure (BP),High blood pressure
+Amlodac 5,Zydus Cadila,38.00,15 tablets,Amlodipine 5mg,IR,Tablet,Calcium channel blocker,Blood Pressure (BP),High blood pressure or chest pain
+Pantop 40,Aristo Pharmaceuticals,54.00,15 tablets,Pantoprazole 40mg,IR,Tablet,Proton pump inhibitor,Acidity / Gas,Acidity and heartburn
+Metformin SR 500,Local Generic,28.00,20 tablets,Metformin HCl 500mg,SR,Tablet,Biguanide,Sugar (Diabetes),Type 2 blood sugar

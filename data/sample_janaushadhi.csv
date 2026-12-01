@@ -1,0 +1,43 @@
+drug_code,generic_name,canonical_composition,release_type,dosage_form,unit_size,mrp_inr
+D001,Telmisartan,Telmisartan 40mg,IR,Tablet,10,12.50
+D002,Telmisartan,Telmisartan 80mg,IR,Tablet,10,21.00
+D003,Telmisartan + Hydrochlorothiazide,Telmisartan 40mg + Hydrochlorothiazide 12.5mg,IR,Tablet,10,17.80
+D004,Amlodipine,Amlodipine 2.5mg,IR,Tablet,10,7.20
+D005,Amlodipine,Amlodipine 5mg,IR,Tablet,10,10.50
+D006,Atorvastatin,Atorvastatin 10mg,IR,Tablet,10,15.40
+D007,Atorvastatin,Atorvastatin 20mg,IR,Tablet,10,24.60
+D008,Atorvastatin,Atorvastatin 40mg,IR,Tablet,10,38.00
+D009,Rosuvastatin,Rosuvastatin 10mg,IR,Tablet,10,22.10
+D010,Rosuvastatin,Rosuvastatin 20mg,IR,Tablet,10,36.50
+D011,Paracetamol,Paracetamol 500mg,IR,Tablet,10,3.50
+D012,Paracetamol,Paracetamol 650mg,IR,Tablet,10,4.80
+D013,Ibuprofen + Paracetamol,Ibuprofen 400mg + Paracetamol 325mg,IR,Tablet,10,9.60
+D014,Ibuprofen,Ibuprofen 400mg,IR,Tablet,10,7.80
+D015,Diclofenac Sodium,Diclofenac Sodium 75mg,SR,Tablet,10,8.90
+D015I,Diclofenac Sodium,Diclofenac Sodium 75mg,IR,Tablet,10,6.40
+D016,Pantoprazole,Pantoprazole 40mg,IR,Tablet,10,11.20
+D017,Pantoprazole + Domperidone,Pantoprazole 40mg + Domperidone 10mg,IR,Tablet,10,16.30
+D018,Rabeprazole,Rabeprazole 20mg,IR,Tablet,10,13.40
+D019,Ranitidine,Ranitidine 150mg,IR,Tablet,10,4.20
+D020,Calcium Carbonate + Vitamin D3,Calcium Carbonate 500mg + Vitamin D3 250IU,IR,Tablet,10,14.70
+D021,Metformin,Metformin HCl 500mg,SR,Tablet,10,9.80
+D022,Metformin,Metformin HCl 500mg,IR,Tablet,10,7.50
+D023,Metformin + Glimepiride,Metformin HCl 500mg + Glimepiride 1mg,SR,Tablet,10,13.60
+D024,Metformin + Glimepiride,Metformin HCl 500mg + Glimepiride 2mg,SR,Tablet,10,15.20
+D025,Metformin + Glimepiride,Metformin HCl 500mg + Glimepiride 1mg,IR,Tablet,10,11.10
+D026,Levothyroxine Sodium,Levothyroxine Sodium 25mcg,IR,Tablet,10,5.60
+D027,Levothyroxine Sodium,Levothyroxine Sodium 50mcg,IR,Tablet,10,8.30
+D028,Aspirin,Aspirin 75mg,IR,Tablet,10,2.90
+D029,Aspirin,Aspirin 325mg,IR,Tablet,10,3.60
+D030,Aspirin + Atorvastatin,Aspirin 75mg + Atorvastatin 10mg,IR,Tablet,10,14.90
+D031,Amoxicillin + Clavulanic Acid,Amoxicillin 500mg + Clavulanic Acid 125mg,IR,Tablet,10,38.60
+D032,Amoxicillin,Amoxicillin 500mg,IR,Tablet,10,13.20
+D033,Azithromycin,Azithromycin 500mg,IR,Tablet,10,29.40
+D034,Metronidazole,Metronidazole 400mg,IR,Tablet,10,6.80
+D035,Montelukast + Levocetirizine,Montelukast 10mg + Levocetirizine 5mg,IR,Tablet,10,21.70
+D036,Montelukast,Montelukast 10mg,IR,Tablet,10,16.20
+D037,Fexofenadine,Fexofenadine 120mg,IR,Tablet,10,19.80
+D038,Cetirizine,Cetirizine 10mg,IR,Tablet,10,3.10
+D039,Paracetamol + Phenylephrine + Chlorpheniramine,Paracetamol 500mg + Phenylephrine 10mg + Chlorpheniramine 2mg,IR,Tablet,10,8.40
+D040,Ascorbic Acid,Ascorbic Acid 500mg,IR,Tablet,10,5.20
+D041,Multivitamin + Zinc,Multivitamin + Zinc 22mg,IR,Tablet,10,12.60
