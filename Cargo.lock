@@ -932,6 +932,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "eval-runner"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "core-matcher",
+ "csv",
+ "rusqlite",
+ "serde",
+ "tokio",
+]
+
+[[package]]
 name = "event-listener"
 version = "5.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

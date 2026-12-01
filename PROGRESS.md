@@ -3,7 +3,7 @@
 ## What has been done so far
 
 ### Phase 1 + 1.5 + 1.6: core matcher + database builder (`crates/`)
-- Cargo workspace at repo root (`resolver = "2"`) with `crates/core-matcher`, `crates/db-builder`, and `src-tauri`.
+- Cargo workspace at repo root (`resolver = "2"`) with `crates/core-matcher`, `crates/db-builder`, `crates/eval-runner`, and `src-tauri`.
 - `core-matcher`: `StripExtraction`, `ScanResult`, `ResolutionStatus`, `GenericMatch`, `Medicine`; canonical salt normalizer (noise-token stripping, salt aliasing, strength normalization, sorted multi-salt keys, strict `release_type` separation); deterministic resolver.
 - SQLite schema + **FTS5 trigram** `brands_fts` (external content, `detail='none'`); weighted scoring (0.55 brand + 0.35 salt + 0.10 strength/release); LASA safety gates (`RetakeRequired`, `FlipStripRequired`, short-only-fragment guardrail); back-side-only fallback; strict salt+release Janaushadhi join (`SR` never matches `IR`).
 - `db-builder` CLI ingests brand CSV + Janaushadhi CSV → `data/medicines.db` (50 brands + 42 generics); `data/sample_50_indian_medicines.csv`, `data/sample_janaushadhi.csv`.
@@ -56,7 +56,29 @@
 - Its `CameraActivity` builds buttons in **raw pixels** (`FrameLayout.LayoutParams(140, 140)`, `marginStart = 48`) anchored with `Gravity.BOTTOM` while hiding the system bars. On the test phone (1080×2340, 450 dpi) the shutter row sat under the gesture area and the post-capture "OK" fell off-screen — exactly the reported bug.
 - It pulled `androidx.camera:camera-core:1.2.2`, which ships `libimage_processing_util_jni.so` with **4 KB** LOAD alignment (`0x1000`), i.e. genuinely not 16 KB compatible. Bumping that would have meant vendoring the plugin's Gradle files.
 
-Replacement: a hidden `<input type="file" accept="image/*" capture="environment">` in `App.tsx`. wry's `RustWebChromeClient.onShowFileChooser` handles `isCaptureEnabled` + `image/*` by launching the system camera (requesting `CAMERA` at runtime). The system camera app owns capture and confirm UI, so it always respects insets and the gesture bar. The chosen file is base64-encoded in the webview (`fileToBase64`, chunked) and posted straight to `analyze_strip`.
+Interim replacement (superseded): a hidden `<input type="file" accept="image/*" capture="environment">` in `App.tsx`, which launched the **system** camera app. It respected insets but broke the flow out of the app, which is why it was replaced.
+
+### Camera capture — in-app CameraX (`strip-camera`)
+
+Capture now happens inside DawaLens, with a live preview and a torch toggle.
+
+- **Kotlin activity** `gen/android/app/src/main/java/com/dawalens/stripreader/CameraCaptureActivity.kt`: full-screen `PreviewView` (`LifecycleCameraController`, `IMAGE_CAPTURE`), dashed strip guide, `Close`, `Take photo` (76 dp) and a `Torch off/on` pill. Every control is sized in **dp** and padded from `systemBars() or displayCutout()` insets, so nothing hides under the gesture bar or notch — the original defect. The torch pill is only shown when `CameraInfo.hasFlashUnit()` is true and is driven by the `torchState` LiveData, so its label always matches the real hardware state.
+- **Kotlin plugin** `StripCameraPlugin.kt`: `@Command capture` → `startActivityForResult` → `@ActivityCallback onCaptured`, resolving `{ path }` on success, `{ reason }` on failure and `{}` on cancel.
+- **Rust bridge** `src-tauri/src/camera.rs`: a `strip-camera` `TauriPlugin` registering the Android class `com.dawalens.stripreader.StripCameraPlugin` via `api.register_android_plugin`, plus the `capture_photo` command. It runs `run_mobile_plugin` on `spawn_blocking`, reads the cached JPEG, deletes it and returns base64 — so the frontend keeps using the same `analyze_strip` path as gallery photos.
+- **Frontend** `src/App.tsx` + `src/lib/tauriApi.ts`: `capturePhoto()` (`invoke("capture_photo")`, `null` when the camera was closed) feeds the existing `analyze` flow, including the front/back flip merge. The `<input capture>` for the camera is gone; the gallery input stays.
+- **Gradle** `app/build.gradle.kts`: `androidx.camera:camera-core|camera-camera2|camera-lifecycle|camera-view:1.5.2`. Version 1.5.2's `libimage_processing_util_jni.so` / `libsurface_util_jni.so` are **16 KB aligned (`0x4000`)** — verified with `llvm-readelf` before adopting, so the old 16 KB dialog cannot come back.
+- Manifest gains `CameraCaptureActivity` (`exported=false`, portrait, `Theme.dawalens.Camera` = black window, no action bar); `CAMERA` runtime permission is requested by the activity itself.
+
+## Phase 5: Round 1 evaluation harness (`crates/eval-runner`)
+
+- `clap` CLI: `--images`, `--ground-truth`, `--db` (default `src-tauri/resources/medicines.db`), `--provider gemini|opencode|custom`, `--model`, `--base-url`, `--api-key-env`, `--rpm` (default 10), `--out`.
+- Reuses `core_matcher::pipeline::analyze_strip_photos` + `ProviderRouter`; **no** duplicated HTTP logic. A single `ModelTarget` goes into `route_order`, so a run never silently fails over to a second provider and the accuracy numbers stay attributable.
+- `--provider custom` is the existing OpenAI-compatible OpenCode client with a user-supplied `--base-url` and `--model` (core-matcher has no third provider kind; adding one would duplicate the client).
+- Rate cap spaces calls at `60/rpm` seconds; `RateLimited` errors back off `max(2^(n+1), retry_after)` up to 3 retries before being recorded as an error.
+- Report: provider/model/base URL/db path/timestamp header, Overall + per-`photo_type` summary (Top-1 brand, salt+release, safe abstention, dangerous wrong-drug, provider errors, avg & P95 latency), and a failure audit listing every dangerous case and every provider error.
+- `data/eval_ground_truth.example.csv`: 13 rows across all four photo types incl. LASA pairs (Telma 40 / Telma-H, Glycomet 500 SR / Glycomet-GP 2).
+- `README.md`: architecture, db rebuild, provider keys, Android (targets, env vars, manifest permissions, dev + APK) and iOS (`NSCameraUsageDescription`), benchmark commands.
+- Checks: `cargo test --workspace` (27 + 5 + 5 tests pass), `cargo build -p eval-runner`, `cargo check --workspace`, `npm run build` all exit 0; `cargo tree | grep -i openssl` empty.
 
 ## Android build + install (verified)
 
@@ -88,7 +110,8 @@ Use the APK flow above for on-device runs. `adb reverse tcp:1420 tcp:1420` is th
 
 ## Known open items
 - Camera → scan → result has not been exercised end-to-end on the phone yet (needs a real strip; the free OpenCode fallback is the zero-key path). The new `save_settings` shape means the installed APK must be rebuilt before provider switching works on device.
-- No live viewfinder/torch: both require `tauri-plugin-camera`, removed for the broken native UI and the 4 KB-aligned `.so`. Capture uses the system camera via file input.
+- In-app camera verified on the phone (`RZCY91DT9QF`, 1080×2340): the activity launches from `capture_photo`, CameraX opens a live capture session (`CameraCaptureSession.onReady OPENED`), the torch pill is shown (flash unit detected) and the uiautomator bounds confirm nothing is clipped — `Close` 131–267, `Torch off` 131–267 (right edge 1038 of 1080), hint 1961–2066, `Take photo` 2066–2270 (204 px = 78 dp) with the gesture bar below it. Still to confirm by hand: torch beam, capture → scan → flip flow with a real strip.
+- `CameraCaptureActivity` is deliberately not exported; launching it with `adb shell am start` therefore fails — drive capture through the app's button.
 - Haptics and settings persistence not yet confirmed by hand on the device.
 - Release APK is signed with the Android debug keystore — swap in a real keystore before any distribution.
 - `gen/android` is generated and gitignored: the `localRelease` signing config there is lost if `tauri android init` is re-run.
