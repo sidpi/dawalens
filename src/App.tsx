@@ -5,6 +5,7 @@ import {
   OPENCODE_DEFAULT_BASE_URL,
   OPENCODE_MODEL_PRESETS,
   analyzeStrip,
+  capturePhoto,
   classifyScanError,
   DEFAULT_SETTINGS,
   getDbStats,
@@ -128,7 +129,6 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [progress, setProgress] = useState("");
 
-  const cameraInput = useRef<HTMLInputElement>(null);
   const galleryInput = useRef<HTMLInputElement>(null);
   /** First photo kept so a back-side shot can be merged into one analysis. */
   const firstPhoto = useRef<string | null>(null);
@@ -196,10 +196,22 @@ export default function App() {
     [settings.target_lang]
   );
 
-  const openShutter = useCallback(() => {
+  const openShutter = useCallback(async () => {
     void haptic("light");
-    cameraInput.current?.click();
-  }, []);
+    try {
+      const photo = await capturePhoto();
+      // `null` means the camera was closed without a photo: stay put.
+      if (!photo) return;
+      const backSide = firstPhoto.current;
+      firstPhoto.current = null;
+      await analyze(backSide ? [backSide, photo] : [photo]);
+    } catch (cause) {
+      const message = errorText(cause);
+      void haptic("warning");
+      setGate({ kind: "error", errorKind: classifyScanError(message), message });
+      setScreen("gate");
+    }
+  }, [analyze]);
 
   const openGallery = useCallback(() => {
     galleryInput.current?.click();
@@ -240,14 +252,6 @@ export default function App() {
   return (
     <div className="screen">
       <input
-        ref={cameraInput}
-        type="file"
-        accept="image/*"
-        capture="environment"
-        style={{ display: "none" }}
-        onChange={onPhotoChosen}
-      />
-      <input
         ref={galleryInput}
         type="file"
         accept="image/*"
@@ -282,14 +286,14 @@ export default function App() {
           gate={gate}
           onRetake={() => {
             firstPhoto.current = null;
-            openShutter();
+            void openShutter();
           }}
           onFlip={() => {
-            openShutter();
+            void openShutter();
           }}
           onOfflineSearch={() => setScreen("search")}
           onOpenSettings={() => setScreen("settings")}
-          onRetry={openShutter}
+          onRetry={() => void openShutter()}
           onHome={() => setScreen("home")}
         />
       )}

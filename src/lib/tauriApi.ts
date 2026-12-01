@@ -50,6 +50,15 @@ export async function analyzeStrip(
   });
 }
 
+/**
+ * Opens the in-app camera. Resolves with a base64 JPEG, or `null` when the
+ * user closed the camera without taking a photo.
+ */
+export async function capturePhoto(): Promise<string | null> {
+  if (!isTauri()) return null;
+  return (await invoke<string | null>("capture_photo")) ?? null;
+}
+
 export async function searchMedicine(query: string): Promise<MedicineSummary[]> {
   if (!isTauri()) return [];
   return invoke<MedicineSummary[]>("search_medicine_manual", { query });

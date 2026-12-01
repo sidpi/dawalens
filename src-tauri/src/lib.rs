@@ -1,3 +1,4 @@
+mod camera;
 mod commands;
 mod db_bootstrap;
 
@@ -19,6 +20,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(tauri_plugin_haptics::init())
+        .plugin(camera::init())
         .setup(|app| {
             let db_path = db_bootstrap::bootstrap(app.handle()).map_err(std::io::Error::other)?;
             let db = Connection::open(&db_path).map_err(std::io::Error::other)?;
@@ -37,7 +39,8 @@ pub fn run() {
             commands::search_medicine_manual,
             commands::get_db_stats,
             commands::save_settings,
-            commands::load_settings
+            commands::load_settings,
+            camera::capture_photo
         ])
         .run(tauri::generate_context!())
         .expect("error while running DawaLens");
