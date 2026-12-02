@@ -46,12 +46,16 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - uses: android-actions/setup-android@v3
-
-      - name: Install Android NDK and build-tools
+      # The ubuntu image already ships the SDK; setup-android v3 fails on the
+      # removed "tools" package, so drive sdkmanager directly.
+      - name: Install Android NDK and platform
         run: |
-          yes | sdkmanager --licenses >/dev/null
-          sdkmanager --install "ndk;$NDK_VERSION" "platforms;android-$COMPILE_SDK" "build-tools;37.0.0"
+          set -euo pipefail
+          SDKMANAGER="$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | tail -1)"
+          echo "using $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" --install "ndk;$NDK_VERSION" "platforms;android-$COMPILE_SDK" "build-tools;37.0.0"
+          ls "$ANDROID_HOME/ndk" "$ANDROID_HOME/platforms"
 
       - name: Check the tag matches tauri.conf.json
         if: startsWith(github.ref, 'refs/tags/v')
@@ -108,7 +112,8 @@ jobs:
           set -euo pipefail
           APK="src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk"
           test -f "$APK"
-          BUILD_TOOLS="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/37.0.0"
+          test -x "$BUILD_TOOLS/zipalign"
           "$BUILD_TOOLS/zipalign" -c -P 16 -v 4 "$APK"
           "$BUILD_TOOLS/aapt2" dump badging "$APK" | grep -E "^package:"
           mkdir -p release
