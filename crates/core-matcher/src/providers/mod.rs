@@ -12,7 +12,7 @@ use crate::StripExtraction;
 pub use router::ProviderRouter;
 
 /// Shared by both providers. Never infer hidden salts or cut-off suffixes.
-pub const MEDICAL_EXTRACTION_PROMPT: &str = "Read a photographed medicine strip or box. Transcribe ONLY text that is visibly printed on it. Never guess, complete, or infer a cut-off suffix (-H, -GP, -AM, -D, SR, ER, XL) or a hidden active ingredient. If aluminium foil glare, blur, or a scissor cut obscures brand or salt text, set is_cut_or_partial to true and lower confidence. Keep the exact visible fragment, even if incomplete. Set quality_issue to 'none' only when the print is fully clear, otherwise 'glare', 'blur', or 'cut_off'. Return the requested JSON object.";
+pub const MEDICAL_EXTRACTION_PROMPT: &str = "Transcribe ONLY characters visibly printed on the medicine strip or box. Never guess cut-off suffixes (-H, -GP, -AM, -D, SR, ER, XL) or invent common medicine names such as Amoxil, Paracetamol, or Aspirin. Return only what is printed in brand_text, salt_text and strengths. If the strip is blank, blurry, glary, or unreadable, return brand_text: null, salt_text: [], strengths: [], quality_issue: \"unreadable\", and confidence: 0.0. If aluminium foil glare, blur, or a scissor cut obscures brand or salt text, set is_cut_or_partial to true and lower confidence. Keep exact visible fragments, even incomplete. Set quality_issue to 'none' only when print is fully clear, otherwise 'glare', 'blur', 'cut_off', or 'unreadable'. Return the requested JSON object.";
 
 pub const GEMINI_VISION_MODEL: &str = "gemini-3.5-flash-lite";
 
@@ -78,6 +78,8 @@ pub enum ProviderError {
     Network(String),
     #[error("parse error: {0}")]
     Parse(String),
+    #[error("vision not supported: {0}")]
+    VisionNotSupported(String),
 }
 
 #[async_trait::async_trait]
@@ -202,6 +204,13 @@ pub(crate) fn key_present(key: &Option<String>) -> bool {
 }
 
 pub(crate) fn normalize_extraction(mut extraction: StripExtraction) -> StripExtraction {
+    if extraction.quality_issue == "unreadable" {
+        extraction.brand_text = None;
+        extraction.composition_text = None;
+        extraction.salt_text = Some(Vec::new());
+        extraction.strengths.clear();
+        extraction.confidence = 0.0;
+    }
     if extraction.is_cut_or_partial {
         if extraction.quality_issue == "none" {
             extraction.quality_issue = "cut_off".to_string();
@@ -319,6 +328,8 @@ mod tests {
             quality_issue: "none".into(),
             confidence: 0.9,
             is_cut_or_partial: true,
+            salt_text: None,
+            strengths: Vec::new(),
         };
         let normalized = normalize_extraction(extraction);
         assert_eq!(normalized.quality_issue, "cut_off");

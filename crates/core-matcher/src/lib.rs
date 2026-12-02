@@ -1,11 +1,14 @@
 pub mod image_prep;
+pub mod json_guard;
 pub mod models;
 pub mod normalizer;
 pub mod pipeline;
 pub mod providers;
 pub mod resolver;
 
-pub use models::{GenericMatch, Medicine, ResolutionStatus, ScanResult, StripExtraction};
+pub use models::{
+    GenericMatch, Medicine, ResolutionStatus, ScanResult, ScoreDebug, StripExtraction,
+};
 pub use providers::{
     LocalizedSummary, ModelTarget, ProviderError, ProviderKind, ProviderRouter, RouterConfig,
     VisionProvider,
@@ -17,6 +20,10 @@ pub enum DawaError {
     Db(#[from] rusqlite::Error),
     #[error("image error: {0}")]
     Image(#[from] image::ImageError),
+    #[error("invalid image: {0}")]
+    InvalidImage(String),
+    #[error("vision not supported by model: {0}")]
+    VisionNotSupported(String),
     #[error("http error: {0}")]
     Http(#[from] reqwest::Error),
     #[error("Gemini request failed: {0}")]
@@ -54,15 +61,17 @@ mod tests {
         purpose: &str,
     ) {
         let norm = super::normalizer::normalize_brand(brand);
+        let core = super::normalizer::brand_core_alias(brand);
         conn.execute(
-            "INSERT INTO brands (id, brand_name, brand_name_norm, manufacturer, price_inr,
-             pack_size, canonical_salt_key, raw_composition, release_type, dosage_form,
-             therapeutic_class, plain_category, common_use_en)
-             VALUES (?1, ?2, ?3, 'Test', 10.0, '10', ?4, ?5, ?6, 'Tablet', 'Test', ?7, ?8)",
+            "INSERT INTO brands (id, brand_name, brand_name_norm, brand_core_alias, manufacturer,
+             price_inr, pack_size, canonical_salt_key, raw_composition, release_type, dosage_form,
+             therapeutic_class, plain_category, common_use_en, source_count)
+             VALUES (?1, ?2, ?3, ?4, 'Test', 10.0, '10', ?5, ?6, ?7, 'Tablet', 'Test', ?8, ?9, 4)",
             params![
                 id,
                 brand,
                 norm,
+                core,
                 canonical_salt(composition),
                 composition,
                 release_type(composition),
@@ -87,6 +96,14 @@ mod tests {
         .unwrap();
     }
 
+    fn seed_alias(conn: &Connection, alias: &str, brand_id: i64) {
+        conn.execute(
+            "INSERT INTO brand_aliases (alias_norm, brand_id) VALUES (?1, ?2)",
+            params![alias, brand_id],
+        )
+        .unwrap();
+    }
+
     fn test_db() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         init_schema(&conn).unwrap();
@@ -96,6 +113,16 @@ mod tests {
         seed_brand(&conn, 4, "Glycomet-GP 1", "Metformin HCl 500mg + Glimepiride 1mg SR", "Sugar (Diabetes)", "Blood sugar");
         seed_brand(&conn, 5, "Glycomet-GP 2", "Metformin HCl 500mg + Glimepiride 2mg SR", "Sugar (Diabetes)", "Blood sugar");
         seed_brand(&conn, 6, "Calpol 500", "Paracetamol 500mg", "Fever / Pain", "Fever or body pain");
+        seed_brand(&conn, 7, "Sumo", "Nimesulide 100mg + Paracetamol 325mg", "Fever / Pain", "Relieves fever and pain");
+        seed_alias(&conn, "sumo", 7);
+        seed_alias(&conn, "sumo tablet", 7);
+        seed_brand(&conn, 8, "Sumo Cold", "Paracetamol 500mg + Phenylephrine 10mg + Chlorpheniramine 2mg", "Allergy / Cold", "Relieves cold symptoms");
+        seed_alias(&conn, "sumo cold", 8);
+        seed_brand(&conn, 9, "Amoxil 500", "Amoxicillin 500mg", "Antibiotic (Infection)", "Treats bacterial infection");
+        seed_alias(&conn, "amoxil", 9);
+        seed_brand(&conn, 10, "Dolo 650", "Paracetamol 650mg", "Fever / Pain", "Reduces fever");
+        seed_brand(&conn, 11, "Dolo 650mg", "Paracetamol 650mg", "Fever / Pain", "Reduces fever");
+        conn.execute("UPDATE brands SET source_count = 1 WHERE id = 11", []).unwrap();
         seed_generic(&conn, "G001", "Metformin", "Metformin HCl 500mg", "IR");
         seed_generic(&conn, "G002", "Paracetamol", "Paracetamol 500mg", "IR");
         conn
@@ -108,7 +135,69 @@ mod tests {
             quality_issue: "none".to_string(),
             confidence: 0.95,
             is_cut_or_partial: false,
+            salt_text: None,
+            strengths: Vec::new(),
         }
+    }
+
+    fn extraction_with_salts(brand: Option<&str>, salts: &[&str]) -> StripExtraction {
+        StripExtraction {
+            salt_text: Some(salts.iter().map(|value| value.to_string()).collect()),
+            ..extraction(brand, None)
+        }
+    }
+
+    #[test]
+    fn test_unlisted_sumo_never_matches_amoxil() {
+        let conn = test_db();
+        let result = resolve(
+            &conn,
+            &[extraction_with_salts(
+                Some("Sumo"),
+                &["Nimesulide 100mg", "Paracetamol 325mg"],
+            )],
+        )
+        .unwrap();
+        match result.status {
+            ResolutionStatus::Verified { medicine, .. } => {
+                assert_eq!(medicine.unwrap().brand_name, "Sumo");
+            }
+            other => panic!("expected Sumo, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_multi_source_consensus_breaks_tie() {
+        let conn = test_db();
+        let result = resolve(&conn, &[extraction(Some("Dolo 650"), None)]).unwrap();
+        match result.status {
+            ResolutionStatus::Verified { medicine, .. } => {
+                assert_eq!(medicine.unwrap().brand_name, "Dolo 650");
+            }
+            other => panic!("expected consensus winner, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_short_brand_alias_matches_sumo_tablet() {
+        let conn = test_db();
+        let plain = resolve(&conn, &[extraction(Some("Sumo"), None)]).unwrap();
+        assert!(matches!(
+            plain.status,
+            ResolutionStatus::Verified { medicine: Some(m), .. } if m.brand_name == "Sumo"
+        ));
+        let with_salts = resolve(
+            &conn,
+            &[extraction_with_salts(
+                Some("Sumo"),
+                &["Nimesulide 100mg", "Paracetamol 325mg"],
+            )],
+        )
+        .unwrap();
+        assert!(matches!(
+            with_salts.status,
+            ResolutionStatus::Verified { medicine: Some(m), .. } if m.brand_name == "Sumo"
+        ));
     }
 
     #[test]

@@ -19,6 +19,7 @@ pub const MAX_RATE_LIMIT_RETRIES: u32 = 3;
 pub enum AbstainReason {
     FlipStripRequired,
     RetakeRequired,
+    NotInDatabase,
 }
 
 impl AbstainReason {
@@ -26,6 +27,7 @@ impl AbstainReason {
         match self {
             AbstainReason::FlipStripRequired => "FlipStripRequired",
             AbstainReason::RetakeRequired => "RetakeRequired",
+            AbstainReason::NotInDatabase => "NotInDatabase",
         }
     }
 }
@@ -196,6 +198,9 @@ impl Harness {
             },
             ResolutionStatus::RetakeRequired { .. } => Verdict::Abstained {
                 reason: AbstainReason::RetakeRequired,
+            },
+            ResolutionStatus::NotInDatabase { .. } => Verdict::Abstained {
+                reason: AbstainReason::NotInDatabase,
             },
         };
 

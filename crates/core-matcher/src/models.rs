@@ -11,6 +11,12 @@ pub struct StripExtraction {
     /// True when foil glare or a scissor cut hides part of the printed text.
     #[serde(default)]
     pub is_cut_or_partial: bool,
+    /// Active ingredients the model actually saw printed on the strip.
+    #[serde(default)]
+    pub salt_text: Option<Vec<String>>,
+    /// Strength tokens the model actually saw printed on the strip.
+    #[serde(default)]
+    pub strengths: Vec<String>,
 }
 
 /// A brand row returned as a match candidate or as the verified medicine.
@@ -18,6 +24,8 @@ pub struct StripExtraction {
 pub struct Medicine {
     pub id: i64,
     pub brand_name: String,
+    #[serde(default)]
+    pub brand_core_alias: String,
     pub manufacturer: String,
     pub price_inr: f64,
     pub pack_size: String,
@@ -28,6 +36,10 @@ pub struct Medicine {
     pub therapeutic_class: String,
     pub plain_category: String,
     pub common_use_en: String,
+    #[serde(default)]
+    pub safety_caution: Option<String>,
+    #[serde(default)]
+    pub source_count: i32,
     pub score: f64,
 }
 
@@ -52,6 +64,17 @@ pub enum ResolutionStatus {
         medicine: Option<Medicine>,
         generic_alternative: Option<GenericMatch>,
     },
+    NotInDatabase {
+        extracted_brand: Option<String>,
+        extracted_salts: Vec<String>,
+        strengths: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ScoreDebug {
+    pub brand_name: String,
+    pub score: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -64,4 +87,8 @@ pub struct ScanResult {
     pub provider_used: String,
     pub model_used: String,
     pub fallback_attempts: u8,
+    #[serde(default)]
+    pub extracted: Option<StripExtraction>,
+    #[serde(default)]
+    pub top_scores: Vec<ScoreDebug>,
 }

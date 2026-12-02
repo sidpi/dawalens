@@ -11,9 +11,10 @@ use super::{
     VisionProvider, MEDICAL_EXTRACTION_PROMPT,
 };
 use crate::image_prep::PreparedImage;
+use crate::json_guard::{parse_extraction, parse_summary};
 use crate::{LocalizedSummary, StripExtraction};
 
-const EXTRACTION_SCHEMA: &str = r#"{"type":"object","properties":{"brand_text":{"type":["string","null"]},"composition_text":{"type":["string","null"]},"quality_issue":{"type":"string"},"confidence":{"type":"number"},"is_cut_or_partial":{"type":"boolean"}},"required":["brand_text","composition_text","quality_issue","confidence","is_cut_or_partial"]}"#;
+const EXTRACTION_SCHEMA: &str = r#"{"type":"object","properties":{"brand_text":{"type":["string","null"]},"composition_text":{"type":["string","null"]},"salt_text":{"type":"array","items":{"type":"string"}},"strengths":{"type":"array","items":{"type":"string"}},"quality_issue":{"type":"string"},"confidence":{"type":"number"},"is_cut_or_partial":{"type":"boolean"}},"required":["brand_text","composition_text","salt_text","strengths","quality_issue","confidence","is_cut_or_partial"]}"#;
 
 #[derive(Deserialize)]
 struct ChatResponse {
@@ -33,91 +34,37 @@ struct ChatMessage {
     reasoning_content: Option<String>,
 }
 
-fn strip_fences(text: &str) -> &str {
-    let text = text.trim();
-    let text = text
-        .strip_prefix("```json")
-        .or_else(|| text.strip_prefix("```"))
-        .unwrap_or(text);
-    let text = text.trim_start_matches(|c: char| c.is_whitespace());
-    let text = text.strip_suffix("```").unwrap_or(text);
-    text.trim()
+fn message_content(body: &str) -> Result<String, ProviderError> {
+    let response: ChatResponse =
+        serde_json::from_str(body).map_err(|error| ProviderError::Parse(error.to_string()))?;
+    response
+        .choices
+        .first()
+        .and_then(|choice| choice.message.content.clone())
+        .ok_or_else(|| ProviderError::Parse("Zen returned no message content".to_string()))
 }
 
-/// Outermost balanced JSON object, ignoring braces inside quoted strings.
-pub(crate) fn extract_json_object(text: &str) -> Option<&str> {
-    let mut start: Option<usize> = None;
-    let mut depth = 0_i32;
-    let mut in_string = false;
-    let mut escaped = false;
-    for (offset, ch) in text.char_indices() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_string = true,
-            '{' => {
-                if start.is_none() {
-                    start = Some(offset);
-                }
-                depth += 1;
-            }
-            '}' => {
-                if start.is_some() {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(&text[start.unwrap()..offset + 1]);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    None
+/// Text-only free models often answer with a refusal instead of an image read.
+fn looks_text_only(content: &str) -> bool {
+    let text = content.to_lowercase();
+    ["text-only", "text only", "cannot process image", "cannot view image",
+     "do not support image", "unable to see the image", "no vision capability"]
+        .iter()
+        .any(|needle| text.contains(needle))
 }
 
 pub(crate) fn extraction_from_chat(body: &str) -> Result<StripExtraction, ProviderError> {
-    let response: ChatResponse =
-        serde_json::from_str(body).map_err(|error| ProviderError::Parse(error.to_string()))?;
-    let content = response
-        .choices
-        .first()
-        .and_then(|choice| choice.message.content.as_deref())
-        .ok_or_else(|| ProviderError::Parse("Zen returned no message content".to_string()))?;
-    let json = extract_json_object(strip_fences(content))
-        .ok_or_else(|| ProviderError::Parse("no JSON object in Zen content".to_string()))?;
-    let extraction: StripExtraction = serde_json::from_str(json)
-        .map_err(|error| ProviderError::Parse(format!("invalid extraction JSON: {error}")))?;
+    let content = message_content(body)?;
+    if looks_text_only(&content) {
+        return Err(ProviderError::VisionNotSupported(content));
+    }
+    let extraction = parse_extraction(&content).map_err(ProviderError::Parse)?;
     Ok(normalize_extraction(extraction))
 }
 
 pub(crate) fn summary_from_chat(body: &str) -> Result<LocalizedSummary, ProviderError> {
-    let response: ChatResponse =
-        serde_json::from_str(body).map_err(|error| ProviderError::Parse(error.to_string()))?;
-    let content = response
-        .choices
-        .first()
-        .and_then(|choice| choice.message.content.as_deref())
-        .ok_or_else(|| ProviderError::Parse("Zen returned no message content".to_string()))?;
-    let cleaned = strip_fences(content);
-    if let Some(object) = extract_json_object(cleaned) {
-        if let Ok(value) = serde_json::from_str::<Value>(object) {
-            if let Some(text) = value.get("text").and_then(Value::as_str) {
-                return Ok(LocalizedSummary {
-                    text: text.to_string(),
-                });
-            }
-        }
-    }
     Ok(LocalizedSummary {
-        text: cleaned.to_string(),
+        text: parse_summary(&message_content(body)?),
     })
 }
 
@@ -229,6 +176,8 @@ impl VisionProvider for OpenCodeZenProvider {
 
 #[cfg(test)]
 mod tests {
+    use crate::json_guard::extract_json_object;
+
     use super::*;
 
     fn image() -> PreparedImage {

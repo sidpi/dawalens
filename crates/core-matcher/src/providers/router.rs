@@ -25,12 +25,16 @@ fn record_failure(
     failures: &mut Vec<String>,
     auth: &mut usize,
     rate: &mut usize,
+    vision: &mut usize,
     retry: &mut u64,
     target: &ModelTarget,
     error: &ProviderError,
 ) {
     if matches!(error, ProviderError::Auth(_)) {
         *auth += 1;
+    }
+    if matches!(error, ProviderError::VisionNotSupported(_)) {
+        *vision += 1;
     }
     if let ProviderError::RateLimited { retry_after_secs } = error {
         *rate += 1;
@@ -44,10 +48,13 @@ fn finish(
     configured: usize,
     auth: usize,
     rate: usize,
+    vision: usize,
     retry: u64,
 ) -> MatcherError {
     if configured == 0 {
         MatcherError::NoProviderConfigured
+    } else if vision == configured {
+        MatcherError::VisionNotSupported(failures.join("; "))
     } else if auth == configured {
         MatcherError::AuthFailed(failures.join("; "))
     } else if rate == configured {
@@ -100,6 +107,7 @@ impl ProviderRouter {
         let mut configured = 0;
         let mut auth = 0;
         let mut rate = 0;
+        let mut vision = 0;
         let mut retry = 60_u64;
 
         for target in &self.config.route_order {
@@ -119,12 +127,20 @@ impl ProviderRouter {
                     ));
                 }
                 Err(error) => {
-                    record_failure(&mut failures, &mut auth, &mut rate, &mut retry, target, &error);
+                    record_failure(
+                        &mut failures,
+                        &mut auth,
+                        &mut rate,
+                        &mut vision,
+                        &mut retry,
+                        target,
+                        &error,
+                    );
                 }
             }
         }
 
-        Err(finish(failures, configured, auth, rate, retry))
+        Err(finish(failures, configured, auth, rate, vision, retry))
     }
 
     pub async fn translate(
@@ -137,6 +153,7 @@ impl ProviderRouter {
         let mut configured = 0;
         let mut auth = 0;
         let mut rate = 0;
+        let mut vision = 0;
         let mut retry = 60_u64;
 
         for target in &self.config.translation_order {
@@ -159,12 +176,20 @@ impl ProviderRouter {
                     ));
                 }
                 Err(error) => {
-                    record_failure(&mut failures, &mut auth, &mut rate, &mut retry, target, &error);
+                    record_failure(
+                        &mut failures,
+                        &mut auth,
+                        &mut rate,
+                        &mut vision,
+                        &mut retry,
+                        target,
+                        &error,
+                    );
                 }
             }
         }
 
-        Err(finish(failures, configured, auth, rate, retry))
+        Err(finish(failures, configured, auth, rate, vision, retry))
     }
 }
 
@@ -201,6 +226,8 @@ mod tests {
                 quality_issue: "none".to_string(),
                 confidence: 0.95,
                 is_cut_or_partial: false,
+                salt_text: None,
+                strengths: Vec::new(),
             }
         }
     }

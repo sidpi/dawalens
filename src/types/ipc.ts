@@ -4,9 +4,20 @@
  * serialises them (no camelCase renaming on the structs).
  */
 
+export type StripExtraction = {
+  brand_text: string | null;
+  composition_text: string | null;
+  quality_issue: string;
+  confidence: number;
+  is_cut_or_partial: boolean;
+  salt_text: string[] | null;
+  strengths: string[];
+};
+
 export type Medicine = {
   id: number;
   brand_name: string;
+  brand_core_alias: string;
   manufacturer: string;
   price_inr: number;
   pack_size: string;
@@ -17,6 +28,8 @@ export type Medicine = {
   therapeutic_class: string;
   plain_category: string;
   common_use_en: string;
+  safety_caution: string | null;
+  source_count: number;
   score: number;
 };
 
@@ -36,7 +49,16 @@ export type ResolutionStatus =
   | { FlipStripRequired: { candidates: Medicine[]; prompt: string } }
   | {
       Verified: { medicine: Medicine | null; generic_alternative: GenericMatch | null };
+    }
+  | {
+      NotInDatabase: {
+        extracted_brand: string | null;
+        extracted_salts: string[];
+        strengths: string[];
+      };
     };
+
+export type ScoreDebug = { brand_name: string; score: number };
 
 export type ScanResult = {
   status: ResolutionStatus;
@@ -46,6 +68,8 @@ export type ScanResult = {
   provider_used: string;
   model_used: string;
   fallback_attempts: number;
+  extracted: StripExtraction | null;
+  top_scores: ScoreDebug[];
 };
 
 /** `search_medicine_manual` returns the 6-field `MedicineSummary`, not `Medicine`. */
@@ -58,7 +82,38 @@ export type MedicineSummary = {
   common_use_en: string;
 };
 
-export type DbStats = { brands: number; generics: number };
+export type DbStats = {
+  brands: number;
+  aliases: number;
+  generics: number;
+  version: string;
+};
+
+export type DbManifest = {
+  schema_version: number;
+  version: string;
+  download_url: string;
+  sha256_zst: string;
+  sha256_db: string;
+  compressed_bytes: number;
+  uncompressed_bytes: number;
+  brand_count: number;
+  alias_count: number;
+  generic_count: number;
+  built_at: string;
+};
+
+export type DbUpdateInfo = {
+  version: string;
+  brands: number;
+  bytes: number;
+};
+
+export type DownloadProgress = {
+  downloaded: number;
+  total: number;
+  percent: number;
+};
 
 export type ProviderId = "gemini" | "opencode_zen";
 

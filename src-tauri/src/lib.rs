@@ -1,6 +1,7 @@
 mod camera;
 mod commands;
 mod db_bootstrap;
+mod db_updater;
 
 use std::sync::Mutex;
 
@@ -8,7 +9,8 @@ use rusqlite::Connection;
 use tauri::Manager;
 
 pub struct AppState {
-    pub db: Mutex<Connection>,
+    /// Hot-swapped by db_updater after a verified release download.
+    pub db: Mutex<Option<Connection>>,
     /// Kept ready for provider injection in the next phase.
     #[allow(dead_code)]
     pub http: reqwest::Client,
@@ -23,7 +25,12 @@ pub fn run() {
         .plugin(camera::init())
         .setup(|app| {
             let db_path = db_bootstrap::bootstrap(app.handle()).map_err(std::io::Error::other)?;
-            let db = Connection::open(&db_path).map_err(std::io::Error::other)?;
+            // No DB is bundled: first launch downloads it from dawalens-db.
+            let db = if db_path.exists() {
+                Some(Connection::open(&db_path).map_err(std::io::Error::other)?)
+            } else {
+                None
+            };
             let http = reqwest::Client::builder()
                 .build()
                 .map_err(std::io::Error::other)?;
@@ -40,6 +47,11 @@ pub fn run() {
             commands::get_db_stats,
             commands::save_settings,
             commands::load_settings,
+            commands::get_db_manifest_url,
+            commands::set_db_manifest_url,
+            commands::check_db_updates,
+            commands::download_full_db,
+            commands::ensure_db_installed,
             camera::capture_photo
         ])
         .run(tauri::generate_context!())
@@ -55,7 +67,7 @@ mod tests {
         let path = std::env::temp_dir().join("dawalens_state_smoke.db");
         let conn = Connection::open_in_memory().unwrap();
         let state = AppState {
-            db: Mutex::new(conn),
+            db: Mutex::new(Some(conn)),
             http: reqwest::Client::new(),
             db_path: path,
         };

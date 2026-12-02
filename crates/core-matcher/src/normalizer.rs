@@ -132,3 +132,20 @@ pub fn normalize_brand(input: &str) -> String {
 pub fn compact_brand(input: &str) -> String {
     normalize_brand(input).replace(' ', "")
 }
+
+/// Retail core alias: dosage-form and pack words removed, LASA suffixes kept.
+pub fn brand_core_alias(input: &str) -> String {
+    const FORM_NOISE: &[&str] = &[
+        "tablet", "tablets", "tab", "capsule", "capsules", "cap", "strip", "strips",
+        "syrup", "gel", "ointment", "cream", "injection", "drops", "ip", "bp", "usp",
+    ];
+    let normalized = normalize_brand(input);
+    let mut words: Vec<&str> = Vec::new();
+    for token in normalized.split_whitespace() {
+        if FORM_NOISE.contains(&token) || token.ends_with("mg") || token.ends_with("ml") {
+            continue;
+        }
+        words.push(token);
+    }
+    words.join(" ")
+}

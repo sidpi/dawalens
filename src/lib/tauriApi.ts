@@ -1,8 +1,12 @@
 /** Thin typed wrapper over the Tauri IPC commands registered in `lib.rs`. */
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 import type {
+  DbManifest,
   DbStats,
+  DbUpdateInfo,
+  DownloadProgress,
   MedicineSummary,
   SaveSettingsInput,
   ScanErrorKind,
@@ -71,6 +75,44 @@ export async function getDbStats(): Promise<DbStats | null> {
   } catch {
     return null;
   }
+}
+
+export async function getDbManifestUrl(): Promise<string> {
+  if (!isTauri()) return "";
+  return invoke<string>("get_db_manifest_url");
+}
+
+export async function setDbManifestUrl(url: string): Promise<string> {
+  if (!isTauri()) return url;
+  return invoke<string>("set_db_manifest_url", { url });
+}
+
+export async function checkDbUpdates(): Promise<DbManifest | null> {
+  if (!isTauri()) return null;
+  try {
+    return await invoke<DbManifest | null>("check_db_updates");
+  } catch {
+    return null;
+  }
+}
+
+export async function downloadFullDb(): Promise<DbUpdateInfo> {
+  return invoke<DbUpdateInfo>("download_full_db");
+}
+
+export async function ensureDbInstalled(): Promise<DbUpdateInfo | null> {
+  if (!isTauri()) return null;
+  return invoke<DbUpdateInfo | null>("ensure_db_installed");
+}
+
+export async function onDbProgress(
+  handler: (progress: DownloadProgress) => void
+): Promise<() => void> {
+  if (!isTauri()) return () => undefined;
+  const unlisten = await listen<DownloadProgress>("db-download-progress", (event) =>
+    handler(event.payload)
+  );
+  return unlisten;
 }
 
 export async function loadSettings(): Promise<UserSettings> {

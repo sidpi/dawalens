@@ -11,6 +11,7 @@ use super::{
     VisionProvider, MEDICAL_EXTRACTION_PROMPT,
 };
 use crate::image_prep::PreparedImage;
+use crate::json_guard::parse_extraction;
 use crate::{LocalizedSummary, StripExtraction};
 
 const ENDPOINT: &str =
@@ -64,13 +65,15 @@ fn extraction_request(images: &[PreparedImage]) -> Value {
                 "properties": {
                     "brand_text": { "type": "STRING", "nullable": true },
                     "composition_text": { "type": "STRING", "nullable": true },
+                    "salt_text": { "type": "ARRAY", "items": { "type": "STRING" } },
+                    "strengths": { "type": "ARRAY", "items": { "type": "STRING" } },
                     "quality_issue": { "type": "STRING" },
                     "confidence": { "type": "NUMBER" },
                     "is_cut_or_partial": { "type": "BOOLEAN" }
                 },
                 "required": [
-                    "brand_text", "composition_text", "quality_issue",
-                    "confidence", "is_cut_or_partial"
+                    "brand_text", "composition_text", "salt_text", "strengths",
+                    "quality_issue", "confidence", "is_cut_or_partial"
                 ]
             }
         }
@@ -135,8 +138,7 @@ impl VisionProvider for GeminiProvider {
         let text = self
             .generate(model, extraction_request(prepared_images))
             .await?;
-        let extraction: StripExtraction = serde_json::from_str(&text)
-            .map_err(|error| ProviderError::Parse(format!("invalid extraction JSON: {error}")))?;
+        let extraction = parse_extraction(&text).map_err(ProviderError::Parse)?;
         Ok(normalize_extraction(extraction))
     }
 

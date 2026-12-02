@@ -1,7 +1,6 @@
 /target/
 *.db
-# The 119 MB raw DB is a local build artifact; the APK embeds medicines.db.zst
-src-tauri/resources/medicines.db
+# All medicine data comes from the dawalens-db GitHub Release, never from git.
 node_modules/
 dist/
 src-tauri/gen/

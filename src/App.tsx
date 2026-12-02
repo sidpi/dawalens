@@ -8,16 +8,24 @@ import {
   capturePhoto,
   classifyScanError,
   DEFAULT_SETTINGS,
+  checkDbUpdates,
+  downloadFullDb,
+  ensureDbInstalled,
+  getDbManifestUrl,
   getDbStats,
   haptic,
   isTauri,
   loadSettings,
+  onDbProgress,
   providerNeedsKey,
   saveSettings,
   searchMedicine,
+  setDbManifestUrl,
 } from "./lib/tauriApi";
 import type {
+  DbManifest,
   DbStats,
+  DownloadProgress,
   Medicine,
   MedicineSummary,
   ProviderId,
@@ -57,6 +65,13 @@ type Screen = "home" | "scanning" | "result" | "gate" | "search" | "settings";
 type Gate =
   | { kind: "flip"; prompt: string; candidates: Medicine[]; photo: string } // photo is a full data URL
   | { kind: "retake"; tip: string }
+  | {
+      kind: "not_in_database";
+      brand: string | null;
+      salts: string[];
+      strengths: string[];
+      photo: string;
+    }
   | { kind: "error"; errorKind: ScanErrorKind; message: string };
 
 /* --------------------------------------------------------------- helpers */
@@ -125,6 +140,7 @@ export default function App() {
   const [settings, setSettings] = useState<UserSettings>(DEFAULT_SETTINGS);
   const [stats, setStats] = useState<DbStats | null>(null);
   const [result, setResult] = useState<ScanResult | null>(null);
+  const [lastDebug, setLastDebug] = useState<ScanResult | null>(null);
   const [gate, setGate] = useState<Gate | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [progress, setProgress] = useState("");
@@ -136,7 +152,14 @@ export default function App() {
 
   useEffect(() => {
     void loadSettings().then(setSettings);
-    void getDbStats().then(setStats);
+    void (async () => {
+      try {
+        await ensureDbInstalled();
+      } catch {
+        /* settings can retry the download manually */
+      }
+      setStats(await getDbStats());
+    })();
   }, []);
 
   useEffect(() => {
@@ -164,6 +187,7 @@ export default function App() {
       try {
         const scanResult = await analyzeStrip(images, settings.target_lang);
         if (cancelled.current) return;
+        setLastDebug(scanResult);
         if ("Verified" in scanResult.status) {
           setResult(scanResult);
           setScreen("result");
@@ -174,6 +198,17 @@ export default function App() {
             kind: "flip",
             prompt: scanResult.status.FlipStripRequired.prompt,
             candidates: scanResult.status.FlipStripRequired.candidates,
+            photo: images[0] ? `data:${mime};base64,${images[0]}` : "",
+          });
+          setScreen("gate");
+          void haptic("warning");
+        } else if ("NotInDatabase" in scanResult.status) {
+          const details = scanResult.status.NotInDatabase;
+          setGate({
+            kind: "not_in_database",
+            brand: details.extracted_brand,
+            salts: details.extracted_salts,
+            strengths: details.strengths,
             photo: images[0] ? `data:${mime};base64,${images[0]}` : "",
           });
           setScreen("gate");
@@ -304,6 +339,7 @@ export default function App() {
         <SettingsSheet
           settings={settings}
           stats={stats}
+          lastDebug={lastDebug}
           onClose={() => setScreen("home")}
           onSaved={(next) => {
             setSettings(next);
@@ -503,6 +539,10 @@ function ResultScreen({
         </section>
       )}
 
+      {medicine?.safety_caution && (
+        <p className="caution">Caution: {medicine.safety_caution}</p>
+      )}
+
       <p className="safety">{SAFETY_LINE}</p>
 
       <div className="sticky-action">
@@ -557,6 +597,36 @@ function GateScreen({
           </button>
           <button className="link" onClick={onHome}>
             Cancel
+          </button>
+        </div>
+      </>
+    );
+  }
+
+  if (gate.kind === "not_in_database") {
+    const salts = gate.salts.length ? gate.salts.join(" + ") : "not read";
+    const strengths = gate.strengths.length ? gate.strengths.join(", ") : "not read";
+    return (
+      <>
+        <h1 className="title">Not in this database</h1>
+        {gate.photo && <img className="thumb" src={gate.photo} alt="Photo taken" />}
+        <div className="card warn">
+          <p className="value">
+            We could not safely match <strong>{gate.brand ?? "the strip"}</strong>.
+          </p>
+          <p className="value small">Salt read: {salts}</p>
+          <p className="value small">Strength read: {strengths}</p>
+        </div>
+        <p className="hint">Photo the shiny back side so the salts can be checked.</p>
+        <div className="sticky-action">
+          <button className="primary" onClick={onFlip}>
+            Snap Reverse Foil Side
+          </button>
+          <button className="link" onClick={onOfflineSearch}>
+            Offline Search
+          </button>
+          <button className="link" onClick={onHome}>
+            Back to camera
           </button>
         </div>
       </>
@@ -724,12 +794,14 @@ function SearchScreen({ onBack }: { onBack: () => void }) {
 function SettingsSheet({
   settings,
   stats,
+  lastDebug,
   onClose,
   onSaved,
   onOfflineSearch,
 }: {
   settings: UserSettings;
   stats: DbStats | null;
+  lastDebug: ScanResult | null;
   onClose: () => void;
   onSaved: (next: UserSettings) => void;
   onOfflineSearch: () => void;
@@ -747,6 +819,81 @@ function SettingsSheet({
   const [reveal, setReveal] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [manifestUrl, setManifestUrl] = useState("");
+  const [manifestEdit, setManifestEdit] = useState("");
+  const [updateInfo, setUpdateInfo] = useState<DbManifest | null>(null);
+  const [progress, setProgress] = useState<DownloadProgress | null>(null);
+  const [dbBusy, setDbBusy] = useState(false);
+
+  useEffect(() => {
+    void getDbManifestUrl().then((url) => {
+      setManifestUrl(url);
+      setManifestEdit(url);
+    });
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    void onDbProgress(setProgress).then((stop) => {
+      if (!active) stop();
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const checkUpdates = async () => {
+    setDbBusy(true);
+    setError(null);
+    try {
+      setUpdateInfo(await checkDbUpdates());
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setDbBusy(false);
+    }
+  };
+
+  const downloadDb = async () => {
+    setDbBusy(true);
+    setError(null);
+    try {
+      await downloadFullDb();
+      setUpdateInfo(null);
+      setProgress(null);
+      onSaved(settings);
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setDbBusy(false);
+    }
+  };
+
+  const resetManifest = async () => {
+    setDbBusy(true);
+    try {
+      const url = await setDbManifestUrl("");
+      setManifestUrl(url);
+      setManifestEdit(url);
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setDbBusy(false);
+    }
+  };
+
+  const saveManifest = async () => {
+    setDbBusy(true);
+    try {
+      const url = await setDbManifestUrl(manifestEdit);
+      setManifestUrl(url);
+      setManifestEdit(url);
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setDbBusy(false);
+    }
+  };
 
   const save = async () => {
     setSaving(true);
@@ -874,12 +1021,80 @@ function SettingsSheet({
         <div className="card">
           <p className="label">Offline database</p>
           <p className="value small">
-            {stats ? `${stats.brands} brands · ${stats.generics} generics` : "Loading…"}
+            {stats
+              ? `${stats.brands.toLocaleString("en-IN")} brands · ${stats.aliases.toLocaleString("en-IN")} aliases · ${stats.generics} generics`
+              : "Loading…"}
           </p>
+          <p className="hint">Version {stats?.version ?? "—"}</p>
+          {progress && (
+            <p className="hint">
+              Downloading {progress.percent}% ({progress.downloaded.toLocaleString("en-IN")} /{" "}
+              {progress.total.toLocaleString("en-IN")} bytes)
+            </p>
+          )}
+          {updateInfo && (
+            <p className="value small">Update available: {updateInfo.version}</p>
+          )}
+          <div className="row-2">
+            <button className="secondary" onClick={checkUpdates} disabled={dbBusy}>
+              Check Updates
+            </button>
+            <button className="primary" onClick={downloadDb} disabled={dbBusy}>
+              {dbBusy ? "Working…" : "Download Full DB"}
+            </button>
+          </div>
           <button className="secondary" onClick={onOfflineSearch}>
             Open Offline Search
           </button>
         </div>
+
+        <details className="card advanced">
+          <summary>Manifest URL</summary>
+          <input
+            className="input"
+            value={manifestEdit}
+            autoComplete="off"
+            spellCheck={false}
+            onChange={(event) => setManifestEdit(event.target.value)}
+          />
+          <p className="hint mono">{manifestUrl}</p>
+          <div className="row-2">
+            <button className="secondary" onClick={saveManifest} disabled={dbBusy}>
+              Save URL
+            </button>
+            <button className="secondary" onClick={resetManifest} disabled={dbBusy}>
+              Reset to Default
+            </button>
+          </div>
+        </details>
+
+        <details className="card advanced">
+          <summary>Last Scan Debug</summary>
+          {lastDebug ? (
+            <>
+              <p className="hint mono">
+                {lastDebug.provider_used} / {lastDebug.model_used} · fallback {lastDebug.fallback_attempts}
+              </p>
+              <pre className="debug">
+                {JSON.stringify(lastDebug.extracted, null, 2)}
+              </pre>
+              <p className="label">Top DB scores</p>
+              {lastDebug.top_scores.length === 0 ? (
+                <p className="hint">No candidates shortlisted.</p>
+              ) : (
+                <ul className="list">
+                  {lastDebug.top_scores.map((score) => (
+                    <li key={score.brand_name} className="value small">
+                      {score.brand_name} — {score.score.toFixed(3)}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </>
+          ) : (
+            <p className="hint">No scan yet on this device.</p>
+          )}
+        </details>
       </div>
     </div>
   );

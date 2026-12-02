@@ -1,29 +1,22 @@
-//! Deterministic resolver: SQLite FTS5 candidate lookup, weighted scoring,
-//! and the LASA (look-alike / sound-alike) safety gate.
+//! Two-stage deterministic resolver: indexed shortlist, then safety-gated scoring.
 
 use std::collections::HashSet;
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
-use crate::models::{GenericMatch, Medicine, ResolutionStatus, ScanResult, StripExtraction};
+use crate::models::{
+    GenericMatch, Medicine, ResolutionStatus, ScanResult, ScoreDebug, StripExtraction,
+};
 use crate::normalizer::{
-    canonical_salt, compact_brand, join_key, normalize_brand, release_marker, release_type,
+    brand_core_alias, canonical_salt, compact_brand, join_key, normalize_brand, release_marker,
+    release_type,
 };
 use crate::Result;
 
 /// Schema shared by db-builder and the resolver. FTS rowids equal brands.id.
-///
-/// The FTS index is external-content so the brand and salt text is not stored
-/// twice in the 253k-row database. `trigram` is deliberate: it matches any
-/// substring of 3+ chars (`comet` finds `glycomet`, `lma` finds `telma`), which
-/// `unicode61` cannot do and the LASA/cut-strip tests depend on. `detail` must
-/// stay at its default: the trigram tokenizer rewrites any 4+ char query token
-/// into an internal phrase, and `detail='none'` rejects those outright.
 pub fn init_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "DROP TABLE IF EXISTS brands_fts;
-         DROP INDEX IF EXISTS idx_brands_salt;
-         DROP INDEX IF EXISTS idx_generics_salt;
          CREATE TABLE IF NOT EXISTS brands (
             id INTEGER PRIMARY KEY,
             brand_name TEXT NOT NULL,
@@ -43,6 +36,10 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
          );
          CREATE VIRTUAL TABLE brands_fts USING fts5(brand_name_norm, canonical_salt_key,
              content='brands', content_rowid='id', tokenize='trigram');
+         CREATE TABLE IF NOT EXISTS brand_aliases (
+            alias_norm TEXT NOT NULL,
+            brand_id INTEGER NOT NULL REFERENCES brands(id)
+         );
          CREATE TABLE IF NOT EXISTS janaushadhi_generics (
             drug_code TEXT PRIMARY KEY,
             generic_name TEXT,
@@ -51,8 +48,27 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             dosage_form TEXT,
             unit_size TEXT,
             mrp_inr REAL
-         );
+         );",
+    )?;
+    // Older seed databases predate these accuracy columns; add them in place.
+    let columns: HashSet<String> = conn
+        .prepare("PRAGMA table_info(brands)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .flatten()
+        .collect();
+    for (name, ddl) in [
+        ("brand_core_alias", "ALTER TABLE brands ADD COLUMN brand_core_alias TEXT"),
+        ("safety_caution", "ALTER TABLE brands ADD COLUMN safety_caution TEXT"),
+        ("source_count", "ALTER TABLE brands ADD COLUMN source_count INTEGER NOT NULL DEFAULT 4"),
+    ] {
+        if !columns.contains(name) {
+            conn.execute(ddl, [])?;
+        }
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_brand_aliases_norm ON brand_aliases(alias_norm);
          CREATE INDEX IF NOT EXISTS idx_brands_name_norm ON brands(brand_name_norm);
+         CREATE INDEX IF NOT EXISTS idx_brands_core_alias ON brands(brand_core_alias);
          CREATE INDEX IF NOT EXISTS idx_brands_salt_release ON brands(canonical_salt_key, release_type);
          CREATE INDEX IF NOT EXISTS idx_generics_salt_release
              ON janaushadhi_generics(canonical_salt_key, release_type);",
@@ -64,19 +80,57 @@ fn row_to_medicine(row: &Row<'_>) -> rusqlite::Result<Medicine> {
     Ok(Medicine {
         id: row.get(0)?,
         brand_name: row.get(1)?,
-        manufacturer: row.get(2)?,
-        // Stored NULL when the source has no parseable MRP.
-        price_inr: row.get::<_, Option<f64>>(3)?.unwrap_or(0.0),
-        pack_size: row.get(4)?,
-        canonical_salt_key: row.get(5)?,
-        raw_composition: row.get(6)?,
-        release_type: row.get(7)?,
-        dosage_form: row.get(8)?,
-        therapeutic_class: row.get(9)?,
-        plain_category: row.get(10)?,
-        common_use_en: row.get(11)?,
+        brand_core_alias: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+        manufacturer: row.get(3)?,
+        price_inr: row.get::<_, Option<f64>>(4)?.unwrap_or(0.0),
+        pack_size: row.get(5)?,
+        canonical_salt_key: row.get(6)?,
+        raw_composition: row.get::<_, Option<String>>(7)?.unwrap_or_default(),
+        release_type: row.get(8)?,
+        dosage_form: row.get::<_, Option<String>>(9)?.unwrap_or_default(),
+        therapeutic_class: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
+        plain_category: row.get::<_, Option<String>>(11)?.unwrap_or_default(),
+        common_use_en: row.get::<_, Option<String>>(12)?.unwrap_or_default(),
+        safety_caution: row.get::<_, Option<String>>(13)?,
+        source_count: row.get::<_, Option<i32>>(14)?.unwrap_or(4),
         score: 0.0,
     })
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> bool {
+    let sql = format!("PRAGMA table_info({table})");
+    conn.prepare(&sql)
+        .and_then(|mut stmt| {
+            stmt.query_map([], |row| row.get::<_, String>(1))
+                .map(|rows| rows.flatten().any(|name| name == column))
+        })
+        .unwrap_or(false)
+}
+
+/// Explicit columns with fallbacks so legacy seed DBs and the enriched
+/// four-source DB both resolve without a schema migration.
+fn medicine_columns(conn: &Connection) -> String {
+    let core = if has_column(conn, "brands", "brand_core_alias") {
+        "COALESCE(brand_core_alias, brand_name_norm)"
+    } else {
+        "brand_name_norm"
+    };
+    let safety = if has_column(conn, "brands", "safety_caution") {
+        "COALESCE(safety_caution, '')"
+    } else {
+        "''"
+    };
+    let source = if has_column(conn, "brands", "source_count") {
+        "COALESCE(source_count, 4)"
+    } else {
+        "4"
+    };
+    format!(
+        "id, brand_name, {core}, manufacturer, price_inr, pack_size, canonical_salt_key, \
+         COALESCE(raw_composition, ''), release_type, COALESCE(dosage_form, ''), \
+         COALESCE(therapeutic_class, ''), COALESCE(plain_category, ''), \
+         COALESCE(common_use_en, ''), {safety}, {source}"
+    )
 }
 
 fn generic_for(conn: &Connection, salt_key: &str, release: &str) -> Result<Option<GenericMatch>> {
@@ -86,7 +140,7 @@ fn generic_for(conn: &Connection, salt_key: &str, release: &str) -> Result<Optio
          WHERE canonical_salt_key = ?1 AND release_type = ?2
          ORDER BY mrp_inr LIMIT 1",
     )?;
-    let found = stmt
+    Ok(stmt
         .query_row(params![salt_key, release.to_uppercase()], |row| {
             Ok(GenericMatch {
                 drug_code: row.get(0)?,
@@ -98,22 +152,16 @@ fn generic_for(conn: &Connection, salt_key: &str, release: &str) -> Result<Optio
                 score: 1.0,
             })
         })
-        .optional()?;
-    Ok(found)
+        .optional()?)
 }
 
-/// Upper bound on the candidate pool handed to the Rust scorer. At 253k rows
-/// the shortlist must stay tiny so resolution fits in a phone frame budget.
 const STAGE_CAP: usize = 150;
-
-/// Words that match most of a 253k-row table and only blur the shortlist.
 const RECALL_STOPWORDS: &[&str] = &[
     "tablet", "tablets", "capsule", "capsules", "syrup", "syrups", "injection", "injections",
     "drop", "drops", "suspension", "solution", "cream", "gel", "ointment", "lotion", "powder",
     "sachet", "spray", "strip", "strips", "bottle", "pack", "tube", "oral", "mg", "ml",
 ];
 
-/// Run one recall query and append unseen ids, preserving query order.
 fn push_ids(
     conn: &Connection,
     sql: &str,
@@ -132,33 +180,15 @@ fn push_ids(
     }
 }
 
-/// SQLite-only candidate recall. Trigram FTS matches substrings of 3+ chars
-/// anywhere in the brand or composition ("comet" finds "glycomet"). Sparse
-/// hits fall back to a bounded LIKE on 3+ char tokens plus the salt key.
-/// 1-2 char tokens (H, GP, 40) never drive recall - they only disambiguate
-/// candidates already recalled. The pool is capped before fuzzy scoring.
+/// Stage A: bounded candidate recall from exact/alias/FTS/salt indexes.
 pub fn candidate_ids(conn: &Connection, brand: &str, composition: &str) -> Vec<i64> {
-    let mut tokens: Vec<String> = Vec::new();
-    for token in normalize_brand(brand)
-        .split_whitespace()
-        .chain(normalize_brand(composition).split_whitespace())
-    {
-        if !tokens.iter().any(|t| t == token) {
-            tokens.push(token.to_string());
-        }
-    }
-
+    let brand_norm = normalize_brand(brand);
+    let core_alias = brand_core_alias(brand);
     let salt_key = canonical_salt(composition);
     let release = release_type(&format!("{brand} {composition}"));
-    let brand_norm = normalize_brand(brand);
-    let comp_norm = normalize_brand(composition);
-    let mut ranked: Vec<i64> = Vec::new();
-    let mut seen: HashSet<i64> = HashSet::new();
+    let mut ranked = Vec::new();
+    let mut seen = HashSet::new();
 
-    // Precision first: exact brand text, an index range scan for prefixes, then
-    // the exact salt+release join that cut strips and back-side-only photos
-    // rely on. These are index lookups, so broad recall must never push them
-    // out of the capped pool.
     if !brand_norm.is_empty() {
         push_ids(
             conn,
@@ -176,6 +206,37 @@ pub fn candidate_ids(conn: &Connection, brand: &str, composition: &str) -> Vec<i
             &mut seen,
             &mut ranked,
         );
+        push_ids(
+            conn,
+            "SELECT brand_id FROM brand_aliases WHERE alias_norm = ?1 LIMIT 40",
+            params![brand_norm],
+            &mut seen,
+            &mut ranked,
+        );
+        push_ids(
+            conn,
+            "SELECT brand_id FROM brand_aliases WHERE alias_norm LIKE ?1 || '%' \
+             ORDER BY length(alias_norm) LIMIT 40",
+            params![brand_norm],
+            &mut seen,
+            &mut ranked,
+        );
+    }
+    if !core_alias.is_empty() && core_alias != brand_norm {
+        push_ids(
+            conn,
+            "SELECT id FROM brands WHERE brand_core_alias = ?1 LIMIT 40",
+            params![core_alias],
+            &mut seen,
+            &mut ranked,
+        );
+        push_ids(
+            conn,
+            "SELECT brand_id FROM brand_aliases WHERE alias_norm = ?1 LIMIT 40",
+            params![core_alias],
+            &mut seen,
+            &mut ranked,
+        );
     }
     if !salt_key.is_empty() {
         push_ids(
@@ -187,25 +248,19 @@ pub fn candidate_ids(conn: &Connection, brand: &str, composition: &str) -> Vec<i
         );
     }
 
-    // Then trigram breadth for cut strips and typos: one cheap query per
-    // selective token, brand tokens first. Ordering by bm25 over an OR of
-    // composition words costs 30-100 ms at 253k rows, while an unordered
-    // per-token probe costs under 1 ms and the Rust scorer ranks the merged
-    // shortlist anyway. Form words ("tablet", "syrup") are dropped: they match
-    // most of the table and only add noise to the pool.
     let mut recall_tokens: Vec<String> = Vec::new();
-    let brand_tokens: Vec<&str> = brand_norm
+    for token in brand_norm
         .split_whitespace()
-        .filter(|t| t.chars().count() >= 3 && !RECALL_STOPWORDS.contains(t))
-        .collect();
-    recall_tokens.extend(brand_tokens.iter().map(|t| (*t).to_string()));
+        .filter(|token| token.chars().count() >= 3 && !RECALL_STOPWORDS.contains(token))
+    {
+        recall_tokens.push(token.to_string());
+    }
     if recall_tokens.len() < 2 {
-        // Composition only helps when the brand text is cut or unreadable.
-        for token in comp_norm
+        for token in normalize_brand(composition)
             .split_whitespace()
-            .filter(|t| t.chars().count() >= 3 && !RECALL_STOPWORDS.contains(t))
+            .filter(|token| token.chars().count() >= 3 && !RECALL_STOPWORDS.contains(token))
         {
-            if !recall_tokens.iter().any(|t| t == token) {
+            if !recall_tokens.iter().any(|value| value == token) {
                 recall_tokens.push(token.to_string());
             }
         }
@@ -224,12 +279,14 @@ pub fn candidate_ids(conn: &Connection, brand: &str, composition: &str) -> Vec<i
         }
     }
 
-    // Last resort: a substring scan only when the trigram index found nothing
-    // at all, so a 253k-row table is never LIKE-scanned on the hot path.
     if ranked.is_empty() {
         let mut clauses: Vec<&str> = Vec::new();
         let mut values: Vec<String> = Vec::new();
-        for token in tokens.iter().filter(|t| t.chars().count() >= 3) {
+        for token in brand_norm
+            .split_whitespace()
+            .chain(normalize_brand(composition).split_whitespace())
+            .filter(|token| token.chars().count() >= 3 && !RECALL_STOPWORDS.contains(token))
+        {
             clauses.push("brand_name_norm LIKE ?");
             values.push(format!("%{}%", token));
         }
@@ -255,32 +312,17 @@ pub fn candidate_ids(conn: &Connection, brand: &str, composition: &str) -> Vec<i
             }
         }
     }
-
     ranked.truncate(STAGE_CAP);
     ranked
 }
 
 fn token_set_score(a: &str, b: &str) -> f64 {
-    let left: HashSet<String> = normalize_brand(a)
-        .split_whitespace()
-        .map(str::to_string)
-        .collect();
-    let right: HashSet<String> = normalize_brand(b)
-        .split_whitespace()
-        .map(str::to_string)
-        .collect();
+    let left: HashSet<String> = normalize_brand(a).split_whitespace().map(str::to_string).collect();
+    let right: HashSet<String> = normalize_brand(b).split_whitespace().map(str::to_string).collect();
     let union = left.union(&right).count();
-    if union == 0 {
-        return 0.0;
-    }
-    left.intersection(&right).count() as f64 / union as f64
+    if union == 0 { 0.0 } else { left.intersection(&right).count() as f64 / union as f64 }
 }
 
-/// Exact > contained fragment > capped fuzzy. The cap keeps a real substring
-/// hit ahead of a near-miss sibling such as Glycomet-GP 1 vs Glycomet-GP 2.
-/// Form and release words that carry no brand identity. "Pan-D Capsule PR" and
-/// a strip reading "Pan-D" must compare equal, otherwise a 253k-row table lets
-/// "Panda Dsr" or "Astrapan-D" outrank the real strip.
 const BRAND_STOPWORDS: &[&str] = &[
     "tablet", "tablets", "capsule", "capsules", "syrup", "syrups", "injection", "injections",
     "drop", "drops", "suspension", "solution", "cream", "gel", "ointment", "lotion", "powder",
@@ -288,73 +330,129 @@ const BRAND_STOPWORDS: &[&str] = &[
     "od", "tr", "la", "ir",
 ];
 
-/// Brand text without dosage form or release noise, compacted.
 fn brand_core(text: &str) -> String {
     let normalized = normalize_brand(text);
     let core: Vec<&str> = normalized
         .split_whitespace()
         .filter(|token| !BRAND_STOPWORDS.contains(token))
         .collect();
-    if core.is_empty() {
-        compact_brand(text)
-    } else {
-        core.join("")
-    }
+    if core.is_empty() { compact_brand(text) } else { core.join("") }
 }
 
 fn brand_similarity(query: &str, candidate: &str) -> f64 {
     let q = brand_core(query);
     let c = brand_core(candidate);
-    if q.is_empty() || c.is_empty() {
-        return 0.0;
-    }
-    if q == c {
-        return 1.0;
-    }
-    // A brand that *starts* with the read text is a far better match than one
-    // that merely embeds it somewhere: "Pan-D" must beat "Astrapan-D", and
-    // "dolo 650" must beat "Aeldolo 650mg", at 253k rows.
+    if q.is_empty() || c.is_empty() { return 0.0; }
+    if q == c { return 1.0; }
     let longer = c.chars().count().max(q.chars().count()) as f64;
     let shorter = c.chars().count().min(q.chars().count()) as f64;
     let tightness = shorter / longer;
-    if c.starts_with(&q) || q.starts_with(&c) {
-        return 0.90 + 0.08 * tightness;
-    }
-    if c.contains(&q) || q.contains(&c) {
-        return 0.72 + 0.18 * tightness;
-    }
+    if c.starts_with(&q) || q.starts_with(&c) { return 0.90 + 0.08 * tightness; }
+    if c.contains(&q) || q.contains(&c) { return 0.72 + 0.18 * tightness; }
     (strsim::jaro_winkler(&q, &c).max(token_set_score(query, candidate)) * 0.80).min(0.80)
 }
 
 fn salt_similarity(query: &str, candidate: &str) -> f64 {
-    if query.is_empty() || candidate.is_empty() {
-        return 0.0;
-    }
-    if query == candidate {
-        return 1.0;
-    }
+    if query.is_empty() || candidate.is_empty() { return 0.0; }
+    if query == candidate { return 1.0; }
     let left: HashSet<&str> = query.split('+').collect();
     let right: HashSet<&str> = candidate.split('+').collect();
     let overlap = left.intersection(&right).count();
-    if overlap == 0 {
-        0.0
-    } else {
-        overlap as f64 / left.len().max(right.len()) as f64
-    }
+    if overlap == 0 { 0.0 } else { overlap as f64 / left.len().max(right.len()) as f64 }
 }
 
-fn retake(tip: &str) -> ScanResult {
+fn extracted_ingredients(salts: &[String]) -> HashSet<String> {
+    salts
+        .iter()
+        .flat_map(|salt| {
+            let normalized = canonical_salt(salt);
+            normalized.split('+').map(str::to_string).collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn shares_ingredient(extracted: &HashSet<String>, candidate_key: &str) -> bool {
+    candidate_key.split('+').any(|part| extracted.contains(part))
+}
+
+/// Brand-alias containment with a real boundary: prefix, suffix (including a
+/// trailing strength) or exact match. A substring in the middle of an unrelated
+/// name such as "sumo" inside "nimsumol" must never count as a match.
+fn alias_match(query: &str, candidate_alias: &str) -> bool {
+    if query.is_empty() || candidate_alias.is_empty() {
+        return false;
+    }
+    let trimmed = candidate_alias.trim_end_matches(|ch: char| ch.is_ascii_digit());
+    candidate_alias == query
+        || candidate_alias.starts_with(query)
+        || candidate_alias.ends_with(query)
+        || trimmed.ends_with(query)
+        || candidate_alias
+            .split_whitespace()
+            .any(|token| token.trim_end_matches(|ch: char| ch.is_ascii_digit()).ends_with(query))
+        || query.starts_with(candidate_alias)
+}
+
+fn short_brand_allowed(query_core: &str, candidate: &Medicine) -> bool {
+    let length = query_core.chars().count();
+    if !(3..=5).contains(&length) {
+        return true;
+    }
+    let alias = compact_brand(&candidate.brand_core_alias);
+    let name = compact_brand(&candidate.brand_name);
+    alias_match(query_core, &alias)
+        || alias_match(query_core, &name)
+        || alias_match(query_core, &candidate.brand_core_alias)
+        || alias_match(query_core, &candidate.brand_name)
+        || strsim::levenshtein(query_core, &alias) <= 1
+        || strsim::levenshtein(query_core, &name) <= 1
+}
+
+fn scan(
+    status: ResolutionStatus,
+    plain_category: Option<String>,
+    purpose_en: Option<String>,
+    extracted: Option<StripExtraction>,
+    top_scores: Vec<ScoreDebug>,
+) -> ScanResult {
     ScanResult {
-        status: ResolutionStatus::RetakeRequired {
-            tip: tip.to_string(),
-        },
-        plain_category: None,
-        purpose_en: None,
+        status,
+        plain_category,
+        purpose_en,
         explanation_localized: None,
         provider_used: String::new(),
         model_used: String::new(),
         fallback_attempts: 0,
+        extracted,
+        top_scores,
     }
+}
+
+fn retake(tip: &str) -> ScanResult {
+    scan(
+        ResolutionStatus::RetakeRequired { tip: tip.to_string() },
+        None,
+        None,
+        None,
+        Vec::new(),
+    )
+}
+
+fn not_in_database(
+    extraction: &StripExtraction,
+    top_scores: Vec<ScoreDebug>,
+) -> ScanResult {
+    scan(
+        ResolutionStatus::NotInDatabase {
+            extracted_brand: extraction.brand_text.clone(),
+            extracted_salts: extraction.salt_text.clone().unwrap_or_default(),
+            strengths: extraction.strengths.clone(),
+        },
+        None,
+        None,
+        Some(extraction.clone()),
+        top_scores,
+    )
 }
 
 /// Resolve one photo or merged front+back photos against medicines.db.
@@ -362,25 +460,53 @@ pub fn resolve(conn: &Connection, extractions: &[StripExtraction]) -> Result<Sca
     let brand_text = extractions
         .iter()
         .filter_map(|e| e.brand_text.as_deref())
-        .filter(|s| !s.trim().is_empty())
+        .filter(|value| !value.trim().is_empty())
         .collect::<Vec<_>>()
         .join(" ");
-    let composition_text = extractions
+    let salt_texts: Vec<String> = extractions
         .iter()
-        .filter_map(|e| e.composition_text.as_deref())
-        .filter(|s| !s.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    let quality_issue = extractions
+        .filter_map(|e| e.salt_text.as_deref())
+        .flatten()
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| value.clone())
+        .collect();
+    let strengths: Vec<String> = extractions
         .iter()
-        .map(|e| e.quality_issue.as_str())
-        .find(|q| *q != "none")
-        .unwrap_or("none")
-        .to_string();
-    let confidence = extractions
-        .iter()
-        .map(|e| e.confidence)
-        .fold(1.0_f64, f64::min);
+        .flat_map(|e| e.strengths.iter())
+        .filter(|value| !value.trim().is_empty())
+        .cloned()
+        .collect();
+    let composition_text = {
+        let printed = extractions
+            .iter()
+            .filter_map(|e| e.composition_text.as_deref())
+            .filter(|value| !value.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if printed.is_empty() {
+            let mut parts = salt_texts.clone();
+            parts.extend(strengths.clone());
+            parts.join(" ")
+        } else {
+            printed
+        }
+    };
+    let merged = StripExtraction {
+        brand_text: if brand_text.is_empty() { None } else { Some(brand_text.clone()) },
+        composition_text: if composition_text.is_empty() { None } else { Some(composition_text.clone()) },
+        quality_issue: extractions
+            .iter()
+            .map(|e| e.quality_issue.as_str())
+            .find(|quality| *quality != "none")
+            .unwrap_or("none")
+            .to_string(),
+        confidence: extractions.iter().map(|e| e.confidence).fold(1.0_f64, f64::min),
+        is_cut_or_partial: extractions.iter().any(|e| e.is_cut_or_partial),
+        salt_text: if salt_texts.is_empty() { None } else { Some(salt_texts.clone()) },
+        strengths,
+    };
+    let quality_issue = merged.quality_issue.as_str();
+    let confidence = merged.confidence;
 
     if quality_issue != "none" && confidence < 0.55 {
         return Ok(retake(
@@ -393,81 +519,82 @@ pub fn resolve(conn: &Connection, extractions: &[StripExtraction]) -> Result<Sca
         ));
     }
 
-    // Short-only fragments cannot be recalled: trigram needs 3 chars and a
-    // LIKE scan would flood the pool. Keep short tokens for scoring only.
     let brand_tokens: Vec<String> = normalize_brand(&brand_text)
         .split_whitespace()
         .map(str::to_string)
         .collect();
     if composition_text.trim().is_empty()
+        && salt_texts.is_empty()
         && !brand_tokens.is_empty()
-        && brand_tokens.iter().all(|t| t.chars().count() < 3)
+        && brand_tokens.iter().all(|token| token.chars().count() < 3)
     {
         if quality_issue != "none" {
             return Ok(retake(
                 "Only a short fragment is visible and the photo is unclear. Photograph the whole strip in good light.",
             ));
         }
-        return Ok(ScanResult {
-            status: ResolutionStatus::FlipStripRequired {
+        return Ok(scan(
+            ResolutionStatus::FlipStripRequired {
                 candidates: Vec::new(),
                 prompt: format!(
                     "Only the short fragment \"{}\" is readable. Photograph the full strip name or its composition side before use.",
                     brand_text.trim()
                 ),
             },
-            plain_category: None,
-            purpose_en: None,
-            explanation_localized: None,
-            provider_used: String::new(),
-            model_used: String::new(),
-            fallback_attempts: 0,
-        });
+            None,
+            None,
+            Some(merged),
+            Vec::new(),
+        ));
     }
 
     let salt_key = canonical_salt(&composition_text);
-    // The marker is often printed on the brand ("Glycomet 500 SR") while the
-    // composition simply says "Metformin 500mg", so both texts are read.
     let release_text = format!("{brand_text} {composition_text}");
     let release = release_type(&release_text);
-    // Whether the photo actually stated SR/PR/... or we defaulted to IR.
     let explicit_release = release_marker(&release_text).is_some();
+    let query_ingredients = extracted_ingredients(&salt_texts);
+    let core_alias = brand_core_alias(&brand_text);
 
     let ids = candidate_ids(conn, &brand_text, &composition_text);
     if ids.is_empty() {
-        return Ok(retake(
-            "No matching strip was found. Photograph the whole strip and its composition side.",
-        ));
+        return Ok(not_in_database(&merged, Vec::new()));
     }
-    let mut sql = String::from(
-        "SELECT id, brand_name, manufacturer, price_inr, pack_size, canonical_salt_key, \
-         raw_composition, release_type, dosage_form, therapeutic_class, plain_category, common_use_en \
-         FROM brands",
-    );
-    if !ids.is_empty() {
-        let placeholders = vec!["?"; ids.len()].join(",");
-        sql.push_str(&format!(" WHERE id IN ({})", placeholders));
-    }
+    let placeholders = vec!["?"; ids.len()].join(",");
+    let columns = medicine_columns(conn);
+    let sql = format!("SELECT {columns} FROM brands WHERE id IN ({placeholders})");
     let mut stmt = conn.prepare(&sql)?;
     let mut candidates: Vec<Medicine> = stmt
         .query_map(rusqlite::params_from_iter(ids.iter()), row_to_medicine)?
         .filter_map(|row| row.ok())
         .collect();
 
+    // Hard Guard 3: zero active-ingredient overlap is an immediate disqualifier.
+    if !query_ingredients.is_empty() {
+        candidates.retain(|candidate| shares_ingredient(&query_ingredients, &candidate.canonical_salt_key));
+    }
+    // Hard Guard 2: short brand names need exact/prefix/near-identical aliases.
+    if !core_alias.is_empty() {
+        candidates.retain(|candidate| short_brand_allowed(&compact_brand(&core_alias), candidate));
+    }
+
     for candidate in &mut candidates {
-        let brand = brand_similarity(&brand_text, &candidate.brand_name);
+        let query_alias = compact_brand(&core_alias);
+        let candidate_alias = compact_brand(&candidate.brand_core_alias);
+        let alias_hit = alias_match(&query_alias, &candidate_alias)
+            || alias_match(&query_alias, &candidate.brand_core_alias)
+            || normalize_brand(&candidate.brand_name) == normalize_brand(&brand_text);
+        let brand = if alias_hit { 1.0 } else { brand_similarity(&brand_text, &candidate.brand_name) };
         let salt = salt_similarity(&salt_key, &candidate.canonical_salt_key);
-        // A marker the strip never printed must not veto a correct brand
-        // ("Pan-D" is stocked as "Capsule PR"), but an explicit mismatch such
-        // as "500 SR" vs a plain tablet still has to lose.
         let strength_release = if release == candidate.release_type {
             1.0
         } else if explicit_release {
             0.0
         } else {
-            0.35
+            // No marker was printed: release is unknown, so it is neutral.
+            1.0
         };
-        candidate.score = 0.55 * brand + 0.35 * salt + 0.10 * strength_release;
+        let consensus = 0.05 * (candidate.source_count.clamp(0, 4) as f64 / 4.0);
+        candidate.score = 0.50 * brand + 0.35 * salt + 0.10 * strength_release + consensus;
     }
     candidates.sort_by(|a, b| {
         b.score
@@ -475,106 +602,120 @@ pub fn resolve(conn: &Connection, extractions: &[StripExtraction]) -> Result<Sca
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.id.cmp(&b.id))
     });
+    let top_scores: Vec<ScoreDebug> = candidates
+        .iter()
+        .take(3)
+        .map(|candidate| ScoreDebug {
+            brand_name: candidate.brand_name.clone(),
+            score: candidate.score,
+        })
+        .collect();
 
-    // Back-side-only fallback: no brand text, so join strictly on salt + release.
-    if brand_text.trim().is_empty() {
-        let key = join_key(&salt_key, &release);
-        let strict: Vec<Medicine> = candidates
-            .iter()
-            .filter(|m| join_key(&m.canonical_salt_key, &m.release_type) == key)
-            .cloned()
-            .collect();
-        if strict.is_empty() {
-            return Ok(retake(
-                "Composition was read but no matching strip was found. Photograph the other side too.",
-            ));
-        }
-        let medicine = strict.first().cloned();
-        let generic = generic_for(conn, &salt_key, &release)?;
-        let (category, purpose) = category_for(conn, &salt_key, medicine.as_ref())?;
-        return Ok(ScanResult {
-            status: ResolutionStatus::Verified {
-                medicine,
-                generic_alternative: generic,
-            },
-            plain_category: category,
-            purpose_en: purpose,
-            explanation_localized: None,
-            provider_used: String::new(),
-            model_used: String::new(),
-            fallback_attempts: 0,
-        });
-    }
-
-    // Compare against the best candidate carrying a *different* salt, so two
-    // pack sizes of the same medicine never hide a real LASA pair.
     let competitor = candidates.first().and_then(|top| {
         candidates
             .iter()
             .skip(1)
             .find(|candidate| candidate.canonical_salt_key != top.canonical_salt_key)
     });
+    let exact_alias_top = candidates.first().is_some_and(|top| {
+        compact_brand(&top.brand_core_alias) == compact_brand(&core_alias)
+    });
+    let exact_alias_runner = competitor.is_some_and(|runner| {
+        compact_brand(&runner.brand_core_alias) == compact_brand(&core_alias)
+    });
     if let (Some(top), Some(runner_up)) = (candidates.first(), competitor) {
-        // Relative gap: a brand-only read tops out around 0.65, so an absolute
-        // 0.12 window would flag every 500/850 strength sibling.
-        if (top.score - runner_up.score) / top.score.max(0.01) < 0.12 {
-            return Ok(ScanResult {
-                status: ResolutionStatus::FlipStripRequired {
+        if !(exact_alias_top && !exact_alias_runner)
+            && (top.score - runner_up.score).abs() / top.score.max(0.01) < 0.12
+            && top.canonical_salt_key != runner_up.canonical_salt_key
+        {
+            return Ok(scan(
+                ResolutionStatus::FlipStripRequired {
                     candidates: vec![top.clone(), runner_up.clone()],
                     prompt: format!(
-                        "This looks like {} or {}. Turn the strip over and photograph the full name before use.",
-                        top.brand_name, runner_up.brand_name
+                        "The strip reads \"{}\". This looks like {} or {}. Turn the strip over and photograph the full name before use.",
+                        brand_text, top.brand_name, runner_up.brand_name
                     ),
                 },
-                plain_category: None,
-                purpose_en: None,
-                explanation_localized: None,
-                provider_used: String::new(),
-                model_used: String::new(),
-                fallback_attempts: 0,
-            });
+                None,
+                None,
+                Some(merged),
+                top_scores,
+            ));
         }
     }
 
-    let medicine = candidates.first().cloned();
-    match medicine {
-        Some(m) => {
-            let generic = generic_for(conn, &m.canonical_salt_key, &m.release_type)?;
-            Ok(ScanResult {
-                status: ResolutionStatus::Verified {
-                    medicine: Some(m.clone()),
+    // Back-side-only: salt and release are the entire identity. This path is
+    // checked before the brand floor because no brand text exists to score.
+    if brand_text.trim().is_empty() {
+        let medicine = candidates.first().cloned();
+        let generic = generic_for(conn, &salt_key, &release)?;
+        let (category, purpose) = if let Some(medicine) = &medicine {
+            (Some(medicine.plain_category.clone()), Some(medicine.common_use_en.clone()))
+        } else {
+            (None, None)
+        };
+        return Ok(scan(
+            ResolutionStatus::Verified {
+                medicine,
+                generic_alternative: generic,
+            },
+            category,
+            purpose,
+            Some(merged),
+            top_scores,
+        ));
+    }
+
+    // Hard Guard 1: never verify below the floor; fall back to strict salt-only.
+    let brand_only = salt_key.is_empty() && salt_texts.is_empty();
+    let top_ok = candidates.first().is_some_and(|top| {
+        if top.score < 0.65 {
+            return false;
+        }
+        if brand_only && brand_similarity(&brand_text, &top.brand_name) < 0.60 {
+            return false;
+        }
+        true
+    });
+    if !top_ok {
+        let strict: Vec<Medicine> = candidates
+            .iter()
+            .filter(|candidate| {
+                join_key(&candidate.canonical_salt_key, &candidate.release_type)
+                    == join_key(&salt_key, &release)
+            })
+            .cloned()
+            .collect();
+        if let Some(medicine) = strict.first() {
+            let generic = generic_for(conn, &salt_key, &release)?;
+            let (category, purpose) = (
+                Some(medicine.plain_category.clone()),
+                Some(medicine.common_use_en.clone()),
+            );
+            return Ok(scan(
+                ResolutionStatus::Verified {
+                    medicine: None,
                     generic_alternative: generic,
                 },
-                plain_category: Some(m.plain_category),
-                purpose_en: Some(m.common_use_en),
-                explanation_localized: None,
-                provider_used: String::new(),
-                model_used: String::new(),
-                fallback_attempts: 0,
-            })
+                category,
+                purpose,
+                Some(merged),
+                top_scores,
+            ));
         }
-        None => Ok(retake(
-            "The strip name did not match any known medicine. Photograph the whole strip.",
-        )),
+        return Ok(not_in_database(&merged, top_scores));
     }
-}
 
-/// Purpose is still needed when only the composition side was readable.
-fn category_for(
-    conn: &Connection,
-    salt_key: &str,
-    medicine: Option<&Medicine>,
-) -> Result<(Option<String>, Option<String>)> {
-    if let Some(m) = medicine {
-        return Ok((Some(m.plain_category.clone()), Some(m.common_use_en.clone())));
-    }
-    let mut stmt = conn.prepare(
-        "SELECT plain_category, common_use_en FROM brands WHERE canonical_salt_key = ?1 LIMIT 1",
-    )?;
-    Ok(stmt
-        .query_row(params![salt_key], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
-        .optional()?
-        .unwrap_or((None, None)))
+    let medicine = candidates.first().cloned().unwrap();
+    let generic = generic_for(conn, &medicine.canonical_salt_key, &medicine.release_type)?;
+    Ok(scan(
+        ResolutionStatus::Verified {
+            medicine: Some(medicine.clone()),
+            generic_alternative: generic,
+        },
+        Some(medicine.plain_category),
+        Some(medicine.common_use_en),
+        Some(merged),
+        top_scores,
+    ))
 }

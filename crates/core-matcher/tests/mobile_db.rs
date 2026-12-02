@@ -36,6 +36,8 @@ fn scan(brand: Option<&str>, composition: Option<&str>) -> StripExtraction {
         quality_issue: "none".to_string(),
         confidence: 0.95,
         is_cut_or_partial: false,
+        salt_text: None,
+        strengths: Vec::new(),
     }
 }
 

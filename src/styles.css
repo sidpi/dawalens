@@ -556,6 +556,30 @@ button.listen {
   border-color: var(--blue);
 }
 
+.caution {
+  margin: 12px 0;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: #fff5dc;
+  color: #7a4b00;
+  font-size: 17px;
+  font-weight: 600;
+  border: 1px solid #e8c56a;
+}
+
+.debug {
+  max-height: 220px;
+  overflow: auto;
+  margin: 8px 0;
+  padding: 10px;
+  border-radius: 8px;
+  background: #f4f5f7;
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .advanced summary {
   font-size: 18px;
   font-weight: 700;

@@ -10,6 +10,7 @@ use serde_json::json;
 use tauri::{AppHandle, State};
 use tauri_plugin_store::StoreExt;
 
+use crate::db_updater::{self, DbManifest, DbUpdateInfo};
 use crate::AppState;
 
 const STORE_PATH: &str = "settings.json";
@@ -27,7 +28,9 @@ pub struct MedicineSummary {
 #[derive(Debug, Serialize)]
 pub struct DbStats {
     pub brands: i64,
+    pub aliases: i64,
     pub generics: i64,
+    pub version: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -136,7 +139,8 @@ pub fn search_medicine_manual(
     state: State<'_, AppState>,
     query: String,
 ) -> Result<Vec<MedicineSummary>, String> {
-    let conn = state.db.lock().map_err(|error| error.to_string())?;
+    let guard = state.db.lock().map_err(|error| error.to_string())?;
+    let conn = guard.as_ref().ok_or_else(|| "database is not ready".to_string())?;
     let fragment = query.trim().replace('"', "\"\"");
     let columns = "brand_name, manufacturer, price_inr, pack_size, plain_category, common_use_en";
 
@@ -197,14 +201,28 @@ pub fn search_medicine_manual(
 
 #[tauri::command]
 pub fn get_db_stats(state: State<'_, AppState>) -> Result<DbStats, String> {
-    let conn = state.db.lock().map_err(|error| error.to_string())?;
+    let guard = state.db.lock().map_err(|error| error.to_string())?;
+    let conn = guard.as_ref().ok_or_else(|| "database is not ready".to_string())?;
     let brands = conn
         .query_row("SELECT COUNT(*) FROM brands", [], |row| row.get(0))
         .map_err(|error| error.to_string())?;
+    let aliases = conn
+        .query_row("SELECT COUNT(*) FROM brand_aliases", [], |row| row.get(0))
+        .unwrap_or(0);
     let generics = conn
         .query_row("SELECT COUNT(*) FROM janaushadhi_generics", [], |row| row.get(0))
         .map_err(|error| error.to_string())?;
-    Ok(DbStats { brands, generics })
+    let version = state
+        .db_path
+        .parent()
+        .and_then(|parent| std::fs::read_to_string(parent.join("db_version.txt")).ok())
+        .unwrap_or_else(|| "seed".to_string());
+    Ok(DbStats {
+        brands,
+        aliases,
+        generics,
+        version: version.trim().to_string(),
+    })
 }
 
 #[tauri::command]
@@ -268,4 +286,58 @@ pub fn load_settings(app: AppHandle) -> Result<UserSettings, String> {
         target_lang,
         font_scale,
     })
+}
+
+#[tauri::command]
+pub fn get_db_manifest_url(app: AppHandle) -> Result<String, String> {
+    db_updater::stored_manifest_url(&app)
+}
+
+#[tauri::command]
+pub fn set_db_manifest_url(app: AppHandle, url: String) -> Result<String, String> {
+    db_updater::set_manifest_url(&app, url)
+}
+
+#[tauri::command]
+pub async fn check_db_updates(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<DbManifest>, String> {
+    let url = db_updater::stored_manifest_url(&app)?;
+    let manifest = db_updater::fetch_manifest(&url).await?;
+    let local = state
+        .db_path
+        .parent()
+        .and_then(|parent| std::fs::read_to_string(parent.join("db_version.txt")).ok())
+        .unwrap_or_default();
+    if local.trim() == manifest.version.trim() {
+        Ok(None)
+    } else {
+        Ok(Some(manifest))
+    }
+}
+
+#[tauri::command]
+pub async fn download_full_db(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DbUpdateInfo, String> {
+    let url = db_updater::stored_manifest_url(&app)?;
+    db_updater::download_and_install(&app, &state, &url).await
+}
+
+/// Called on app start: downloads the release DB when no local copy exists.
+#[tauri::command]
+pub async fn ensure_db_installed(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<DbUpdateInfo>, String> {
+    let ready = state.db.lock().map_err(|error| error.to_string())?.is_some();
+    if ready {
+        return Ok(None);
+    }
+    let url = db_updater::stored_manifest_url(&app)?;
+    Ok(Some(
+        db_updater::download_and_install(&app, &state, &url).await?,
+    ))
 }
