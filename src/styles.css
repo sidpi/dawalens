@@ -590,6 +590,71 @@ button.listen {
   align-items: center;
 }
 
+/* ------------------------------------------------------------- updates */
+
+.section-title {
+  margin: 6px 0 0;
+  font-size: 24px;
+  font-weight: 900;
+}
+
+.badge {
+  flex: none;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 2px solid var(--line);
+  font-size: 14px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+  background: #fff;
+}
+
+.badge-ok {
+  color: var(--accent-dark);
+  background: var(--ok-bg);
+  border-color: #b7dcc3;
+}
+
+.badge-new {
+  color: #fff;
+  background: var(--blue);
+  border-color: #082d6b;
+}
+
+.ok-text {
+  color: var(--accent-dark);
+  font-weight: 700;
+}
+
+.progress-track {
+  height: 14px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: #eee9da;
+  border: 2px solid var(--line);
+}
+
+.progress-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.2s linear;
+}
+
+.notes {
+  margin: 0;
+  max-height: 140px;
+  overflow-y: auto;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: #f7f4ea;
+  border: 1px solid var(--line);
+  font-size: 16px;
+  white-space: pre-wrap;
+  color: var(--muted);
+}
+
 .toast {
   position: fixed;
   left: 50%;

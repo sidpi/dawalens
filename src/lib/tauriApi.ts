@@ -3,10 +3,14 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
 import type {
+  AppUpdateProgress,
+  AppUpdateStatus,
   DbManifest,
   DbStats,
   DbUpdateInfo,
+  DbUpdateStatus,
   DownloadProgress,
+  InstallTriggerResult,
   MedicineSummary,
   SaveSettingsInput,
   ScanErrorKind,
@@ -37,6 +41,7 @@ export const DEFAULT_SETTINGS: UserSettings = {
   gemini_model: null,
   opencode_model: null,
   active_provider: "gemini",
+  app_repo: "",
   target_lang: "hi",
   font_scale: 1,
 };
@@ -113,6 +118,63 @@ export async function onDbProgress(
     handler(event.payload)
   );
   return unlisten;
+}
+
+/** Compares the `dawalens-db` manifest with the database on this phone. */
+export async function checkDbUpdate(): Promise<DbUpdateStatus> {
+  return invoke<DbUpdateStatus>("check_db_update");
+}
+
+/** Downloads, verifies and hot-swaps the full database. */
+export async function downloadFullDatabase(): Promise<DbStats> {
+  return invoke<DbStats>("download_full_database");
+}
+
+export async function checkAppUpdate(): Promise<AppUpdateStatus> {
+  if (!isTauri()) throw new Error("App updates need the phone app.");
+  return invoke<AppUpdateStatus>("check_app_update");
+}
+
+export async function downloadAndInstallAppUpdate(
+  downloadUrl: string,
+  expectedSha256Url: string | null,
+  releaseHtmlUrl: string
+): Promise<InstallTriggerResult> {
+  return invoke<InstallTriggerResult>("download_and_install_app_update", {
+    downloadUrl,
+    expectedSha256Url,
+    releaseHtmlUrl,
+  });
+}
+
+/** Re-opens the installer for an APK that is already on disk. */
+export async function installDownloadedUpdate(): Promise<InstallTriggerResult> {
+  return invoke<InstallTriggerResult>("install_downloaded_update");
+}
+
+export async function onAppUpdateProgress(
+  handler: (progress: AppUpdateProgress) => void
+): Promise<() => void> {
+  if (!isTauri()) return () => undefined;
+  const unlisten = await listen<AppUpdateProgress>("app-update-progress", (event) =>
+    handler(event.payload)
+  );
+  return unlisten;
+}
+
+export async function getAppVersion(): Promise<string> {
+  if (!isTauri()) return "";
+  return invoke<string>("get_app_version");
+}
+
+export async function getAppRepo(): Promise<string> {
+  if (!isTauri()) return "";
+  return invoke<string>("get_app_repo");
+}
+
+export async function setAppRepo(repo: string): Promise<string> {
+  if (!isTauri()) return repo;
+  return invoke<string>("set_app_repo", { repo });
 }
 
 export async function loadSettings(): Promise<UserSettings> {

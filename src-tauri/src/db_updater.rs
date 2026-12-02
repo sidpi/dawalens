@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use tauri::{Emitter, Manager};
 use tauri_plugin_store::StoreExt;
 
+use crate::commands::DbStats;
 use crate::AppState;
 
 const STORE_PATH: &str = "settings.json";
@@ -44,9 +45,22 @@ pub struct DbManifest {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DownloadProgress {
+    #[serde(default)]
+    pub stage: String,
     pub downloaded: u64,
     pub total: u64,
     pub percent: u8,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DbUpdateStatus {
+    pub update_available: bool,
+    pub current_version: String,
+    pub latest_version: String,
+    pub brand_count: u64,
+    pub compressed_bytes: u64,
+    pub is_seed_only: bool,
+    pub built_at: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -83,10 +97,73 @@ pub fn set_manifest_url(app: &tauri::AppHandle, url: String) -> Result<String, S
     Ok(resolved)
 }
 
+pub fn current_version(state: &AppState) -> String {
+    state
+        .db_path
+        .parent()
+        .and_then(|parent| fs::read_to_string(parent.join("db_version.txt")).ok())
+        .unwrap_or_else(|| "none".to_string())
+        .trim()
+        .to_string()
+}
+
+fn is_seed_only(state: &AppState) -> bool {
+    let Ok(guard) = state.db.lock() else {
+        return true;
+    };
+    let Some(conn) = guard.as_ref() else {
+        return true;
+    };
+    let brands: i64 = conn
+        .query_row("SELECT COUNT(*) FROM brands", [], |row| row.get(0))
+        .unwrap_or(0);
+    brands < 1000
+}
+
+pub async fn check_db_update(
+    app: &tauri::AppHandle,
+    state: &AppState,
+) -> Result<DbUpdateStatus, String> {
+    let url = stored_manifest_url(app)?;
+    let manifest = fetch_manifest(&url).await?;
+    let current = current_version(state);
+    Ok(DbUpdateStatus {
+        update_available: current != manifest.version.trim() || is_seed_only(state),
+        current_version: current,
+        latest_version: manifest.version,
+        brand_count: manifest.brand_count,
+        compressed_bytes: manifest.compressed_bytes,
+        is_seed_only: is_seed_only(state),
+        built_at: manifest.built_at,
+    })
+}
+
+pub async fn download_full_database(
+    app: &tauri::AppHandle,
+    state: &AppState,
+) -> Result<DbStats, String> {
+    let url = stored_manifest_url(app)?;
+    let info = download_and_install(app, state, &url).await?;
+    let guard = state.db.lock().map_err(|error| error.to_string())?;
+    let conn = guard.as_ref().ok_or_else(|| "database not ready".to_string())?;
+    let aliases = conn
+        .query_row("SELECT COUNT(*) FROM brand_aliases", [], |row| row.get(0))
+        .unwrap_or(0);
+    let generics = conn
+        .query_row("SELECT COUNT(*) FROM janaushadhi_generics", [], |row| row.get(0))
+        .unwrap_or(0);
+    Ok(DbStats {
+        brands: info.brands,
+        aliases,
+        generics,
+        version: info.version,
+    })
+}
+
 fn client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::limited(10))
-        .user_agent("DawaLens-Mobile/1.0")
+        .user_agent(concat!("DawaLens-Mobile/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(15))
         .build()
         .map_err(|error| error.to_string())
@@ -144,6 +221,15 @@ pub async fn download_and_install(
     let mut file = File::create(&zst_tmp).map_err(|error| error.to_string())?;
     let mut hasher = Sha256::new();
     let mut downloaded = 0_u64;
+    let _ = app.emit(
+        "db-download-progress",
+        DownloadProgress {
+            stage: "downloading".to_string(),
+            downloaded,
+            total,
+            percent: 0,
+        },
+    );
     while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
         file.write_all(&chunk).map_err(|error| error.to_string())?;
         hasher.update(&chunk);
@@ -156,6 +242,7 @@ pub async fn download_and_install(
         let _ = app.emit(
             "db-download-progress",
             DownloadProgress {
+                stage: "downloading".to_string(),
                 downloaded,
                 total,
                 percent,
@@ -163,6 +250,15 @@ pub async fn download_and_install(
         );
     }
     drop(file);
+    let _ = app.emit(
+        "db-download-progress",
+        DownloadProgress {
+            stage: "verifying".to_string(),
+            downloaded,
+            total,
+            percent: 100,
+        },
+    );
     let zst_hash = hex::encode(hasher.finalize());
     if zst_hash != manifest.sha256_zst {
         let _ = fs::remove_file(&zst_tmp);
@@ -215,8 +311,26 @@ pub async fn download_and_install(
     .map_err(|error| error.to_string())?;
     let _ = fs::remove_file(&zst_tmp);
 
+    let _ = app.emit(
+        "db-download-progress",
+        DownloadProgress {
+            stage: "installing".to_string(),
+            downloaded,
+            total,
+            percent: 100,
+        },
+    );
     let conn = Connection::open(&final_path).map_err(|error| error.to_string())?;
     *state.db.lock().map_err(|error| error.to_string())? = Some(conn);
+    let _ = app.emit(
+        "db-download-progress",
+        DownloadProgress {
+            stage: "done".to_string(),
+            downloaded,
+            total,
+            percent: 100,
+        },
+    );
     Ok(DbUpdateInfo {
         version: manifest.version,
         brands,

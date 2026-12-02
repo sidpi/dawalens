@@ -150,6 +150,7 @@ present in this repository):
 <uses-permission android:name="android.permission.CAMERA" />
 <uses-permission android:name="android.permission.INTERNET" />
 <uses-permission android:name="android.permission.VIBRATE" />
+<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
 <uses-feature android:name="android.hardware.camera" android:required="true" />
 <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
@@ -158,6 +159,31 @@ present in this repository):
 
 `CAMERA` is requested at runtime by `CameraCaptureActivity` (CameraX preview + torch); the
 flash/autofocus features are optional so phones without them can still install.
+
+`REQUEST_INSTALL_PACKAGES` lets the in-app updater hand a downloaded APK to Android's package
+installer. The APK is shared through the `androidx.core.content.FileProvider` declared in the
+same manifest (`${applicationId}.fileprovider`), whose `res/xml/file_paths.xml` exposes
+`<cache-path name="apk_updates" path="updates/" />` — the folder
+`app_updater::download_and_install_app_update` writes to.
+
+### 4.3.1 In-app updates
+
+The Settings sheet carries two independent update cards:
+
+- **Medicine database** — `check_db_update` reads the `manifest.json` of the `dawalens-db`
+  `db-latest` release and compares its `version` with the installed `db_version.txt`;
+  `download_full_database` streams `medicines.db.zst`, verifies both SHA-256 digests, unpacks
+  it with pure-Rust `ruzstd` and hot-swaps the live SQLite connection.
+- **App software** — `check_app_update` reads
+  `https://api.github.com/repos/<owner>/<repo>/releases/latest`, prefers the `.apk` asset that
+  matches the device ABI (falling back to `universal`), and
+  `download_and_install_app_update` verifies an optional `SHA256SUMS.txt` before opening the
+  package installer. When Android asks for "install unknown apps" permission, the sheet offers
+  **Install Downloaded Update** so the APK is not downloaded twice.
+
+Both sources are editable under **Settings → Advanced: update sources** without rebuilding the
+APK; the compile-time defaults come from `DAWALENS_DB_MANIFEST_URL` and `DAWALENS_APP_REPO`
+(`src-tauri/src/db_updater.rs`, `src-tauri/src/app_updater.rs`).
 
 ### 4.4 Run on a USB device
 

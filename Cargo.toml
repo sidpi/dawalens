@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core-matcher", "crates/db-builder", "crates/eval-runner", "src-tauri"]
+members = ["crates/core-matcher", "crates/db-builder", "crates/eval-runner", "src-tauri", "crates/tauri-plugin-apk-installer"]
 
 [workspace.package]
 version = "0.1.0"

@@ -21,7 +21,9 @@ serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 base64 = "0.22"
 core-matcher = { path = "../crates/core-matcher" }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tauri-plugin-apk-installer = { path = "../crates/tauri-plugin-apk-installer" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+semver = "1"
 # Pure-Rust zstd decoding for the compressed seed DB (Android-safe, no C build).
 ruzstd = "0.7"
 sha2 = "0.10"

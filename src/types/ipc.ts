@@ -110,8 +110,47 @@ export type DbUpdateInfo = {
 };
 
 export type DownloadProgress = {
+  stage: string;
   downloaded: number;
   total: number;
+  percent: number;
+};
+
+/** `check_db_update` — compares the `dawalens-db` manifest with this install. */
+export type DbUpdateStatus = {
+  update_available: boolean;
+  current_version: string;
+  latest_version: string;
+  brand_count: number;
+  compressed_bytes: number;
+  is_seed_only: boolean;
+  built_at: string;
+};
+
+/** `check_app_update` — the matching `.apk` asset of the latest GitHub release. */
+export type AppUpdateStatus = {
+  update_available: boolean;
+  current_version: string;
+  latest_version: string;
+  release_notes: string;
+  apk_name: string | null;
+  apk_download_url: string | null;
+  apk_size_bytes: number | null;
+  sha256_url: string | null;
+  release_html_url: string;
+};
+
+/** What happened when the APK was handed to Android's package installer. */
+export type InstallTriggerResult = {
+  status: "installer_launched" | "permission_required" | "open_browser" | string;
+  message: string;
+  url: string | null;
+};
+
+export type AppUpdateProgress = {
+  stage: string;
+  downloaded_bytes: number;
+  total_bytes: number;
   percent: number;
 };
 
@@ -124,6 +163,8 @@ export type UserSettings = {
   gemini_model: string | null;
   opencode_model: string | null;
   active_provider: string;
+  /** `owner/repo` used for the app self-updater. */
+  app_repo: string;
   target_lang: string;
   font_scale: number;
 };

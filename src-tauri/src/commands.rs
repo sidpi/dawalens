@@ -10,7 +10,8 @@ use serde_json::json;
 use tauri::{AppHandle, State};
 use tauri_plugin_store::StoreExt;
 
-use crate::db_updater::{self, DbManifest, DbUpdateInfo};
+use crate::app_updater::{self, AppUpdateStatus, InstallTriggerResult};
+use crate::db_updater::{self, DbManifest, DbUpdateInfo, DbUpdateStatus};
 use crate::AppState;
 
 const STORE_PATH: &str = "settings.json";
@@ -42,6 +43,7 @@ pub struct UserSettings {
     pub opencode_model: Option<String>,
     /// "gemini" or "opencode_zen"; controls which provider is tried first.
     pub active_provider: String,
+    pub app_repo: String,
     pub target_lang: String,
     pub font_scale: f64,
 }
@@ -235,6 +237,7 @@ pub fn save_settings(
     gemini_model: Option<String>,
     opencode_model: Option<String>,
     active_provider: Option<String>,
+    app_repo: Option<String>,
     target_lang: String,
 ) -> Result<(), String> {
     let store = app.store(STORE_PATH).map_err(|error| error.to_string())?;
@@ -252,6 +255,7 @@ pub fn save_settings(
     optional("opencode_base_url", opencode_base_url);
     optional("gemini_model", gemini_model);
     optional("opencode_model", opencode_model);
+    optional("app_repo", app_repo);
     store.set(
         "active_provider",
         json!(active_provider.unwrap_or_else(|| "gemini".to_string())),
@@ -283,6 +287,9 @@ pub fn load_settings(app: AppHandle) -> Result<UserSettings, String> {
         opencode_model: setting_string(&store, "opencode_model"),
         active_provider: setting_string(&store, "active_provider")
             .unwrap_or_else(|| "gemini".to_string()),
+        app_repo: app_updater::resolve_app_repo(
+            &setting_string(&store, "app_repo").unwrap_or_default(),
+        ),
         target_lang,
         font_scale,
     })
@@ -340,4 +347,66 @@ pub async fn ensure_db_installed(
     Ok(Some(
         db_updater::download_and_install(&app, &state, &url).await?,
     ))
+}
+
+#[tauri::command]
+pub async fn check_db_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DbUpdateStatus, String> {
+    db_updater::check_db_update(&app, &state).await
+}
+
+#[tauri::command]
+pub async fn download_full_database(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DbStats, String> {
+    db_updater::download_full_database(&app, &state).await
+}
+
+#[tauri::command]
+pub async fn check_app_update(app: AppHandle) -> Result<AppUpdateStatus, String> {
+    let version = app.package_info().version.to_string();
+    app_updater::check_app_update(&app, &version).await
+}
+
+#[tauri::command]
+pub async fn download_and_install_app_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    download_url: String,
+    expected_sha256_url: Option<String>,
+    release_html_url: String,
+) -> Result<InstallTriggerResult, String> {
+    let version = app.package_info().version.to_string();
+    app_updater::download_and_install_app_update(
+        &app,
+        &state,
+        &download_url,
+        expected_sha256_url.as_deref(),
+        &release_html_url,
+        &version,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn install_downloaded_update(app: AppHandle) -> Result<InstallTriggerResult, String> {
+    app_updater::install_cached_apk(&app).await
+}
+
+#[tauri::command]
+pub fn get_app_version(app: AppHandle) -> String {
+    app.package_info().version.to_string()
+}
+
+#[tauri::command]
+pub fn get_app_repo(app: AppHandle) -> Result<String, String> {
+    app_updater::stored_app_repo(&app)
+}
+
+#[tauri::command]
+pub fn set_app_repo(app: AppHandle, repo: String) -> Result<String, String> {
+    app_updater::set_app_repo(&app, repo)
 }

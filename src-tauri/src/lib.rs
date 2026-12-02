@@ -1,3 +1,4 @@
+mod app_updater;
 mod camera;
 mod commands;
 mod db_bootstrap;
@@ -23,7 +24,9 @@ pub fn run() {
         .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(tauri_plugin_haptics::init())
         .plugin(camera::init())
+        .plugin(tauri_plugin_apk_installer::init())
         .setup(|app| {
+            app_updater::clean_old_apks(app.handle()).map_err(std::io::Error::other)?;
             let db_path = db_bootstrap::bootstrap(app.handle()).map_err(std::io::Error::other)?;
             // No DB is bundled: first launch downloads it from dawalens-db.
             let db = if db_path.exists() {
@@ -52,6 +55,14 @@ pub fn run() {
             commands::check_db_updates,
             commands::download_full_db,
             commands::ensure_db_installed,
+            commands::check_db_update,
+            commands::download_full_database,
+            commands::check_app_update,
+            commands::download_and_install_app_update,
+            commands::install_downloaded_update,
+            commands::get_app_version,
+            commands::get_app_repo,
+            commands::set_app_repo,
             camera::capture_photo
         ])
         .run(tauri::generate_context!())

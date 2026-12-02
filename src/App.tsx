@@ -8,9 +8,16 @@ import {
   capturePhoto,
   classifyScanError,
   DEFAULT_SETTINGS,
-  checkDbUpdates,
-  downloadFullDb,
+  checkAppUpdate,
+  checkDbUpdate,
+  downloadAndInstallAppUpdate,
+  downloadFullDatabase,
   ensureDbInstalled,
+  getAppRepo,
+  getAppVersion,
+  installDownloadedUpdate,
+  onAppUpdateProgress,
+  setAppRepo,
   getDbManifestUrl,
   getDbStats,
   haptic,
@@ -23,9 +30,12 @@ import {
   setDbManifestUrl,
 } from "./lib/tauriApi";
 import type {
-  DbManifest,
+  AppUpdateProgress,
+  AppUpdateStatus,
   DbStats,
+  DbUpdateStatus,
   DownloadProgress,
+  InstallTriggerResult,
   Medicine,
   MedicineSummary,
   ProviderId,
@@ -79,6 +89,18 @@ type Gate =
 function rupees(value: number): string {
   return `₹${value.toFixed(2)}`;
 }
+
+function megabytes(bytes: number | null): string {
+  if (!bytes) return "size unknown";
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+const STAGE_TEXT: Record<string, string> = {
+  downloading: "Downloading…",
+  verifying: "Verifying…",
+  installing: "Installing…",
+  done: "Updated!",
+};
 
 function languageOf(code: string): Language {
   return LANGUAGES.find((language) => language.code === code) ?? LANGUAGES[1];
@@ -347,6 +369,7 @@ export default function App() {
             setScreen("home");
             setToast("Settings saved");
           }}
+          onDbUpdated={setStats}
           onOfflineSearch={() => setScreen("search")}
         />
       )}
@@ -797,6 +820,7 @@ function SettingsSheet({
   lastDebug,
   onClose,
   onSaved,
+  onDbUpdated,
   onOfflineSearch,
 }: {
   settings: UserSettings;
@@ -804,6 +828,7 @@ function SettingsSheet({
   lastDebug: ScanResult | null;
   onClose: () => void;
   onSaved: (next: UserSettings) => void;
+  onDbUpdated: (next: DbStats) => void;
   onOfflineSearch: () => void;
 }) {
   const [active, setActive] = useState<ProviderId>(
@@ -821,20 +846,40 @@ function SettingsSheet({
   const [error, setError] = useState<string | null>(null);
   const [manifestUrl, setManifestUrl] = useState("");
   const [manifestEdit, setManifestEdit] = useState("");
-  const [updateInfo, setUpdateInfo] = useState<DbManifest | null>(null);
+  const [dbStatus, setDbStatus] = useState<DbUpdateStatus | null>(null);
   const [progress, setProgress] = useState<DownloadProgress | null>(null);
   const [dbBusy, setDbBusy] = useState(false);
+  const [dbJustUpdated, setDbJustUpdated] = useState(false);
+  const [appVersion, setAppVersion] = useState("");
+  const [repo, setRepo] = useState("");
+  const [repoEdit, setRepoEdit] = useState("");
+  const [appStatus, setAppStatus] = useState<AppUpdateStatus | null>(null);
+  const [appProgress, setAppProgress] = useState<AppUpdateProgress | null>(null);
+  const [appBusy, setAppBusy] = useState(false);
+  const [install, setInstall] = useState<InstallTriggerResult | null>(null);
 
   useEffect(() => {
     void getDbManifestUrl().then((url) => {
       setManifestUrl(url);
       setManifestEdit(url);
     });
+    void getAppRepo().then((value) => {
+      setRepo(value);
+      setRepoEdit(value);
+    });
+    void getAppVersion().then(setAppVersion);
   }, []);
 
   useEffect(() => {
     let active = true;
-    void onDbProgress(setProgress).then((stop) => {
+    void onDbProgress((next) => {
+      setProgress(next.stage === "done" ? null : next);
+    }).then((stop) => {
+      if (!active) stop();
+    });
+    void onAppUpdateProgress((next) => {
+      setAppProgress(next.stage === "done" ? null : next);
+    }).then((stop) => {
       if (!active) stop();
     });
     return () => {
@@ -842,11 +887,12 @@ function SettingsSheet({
     };
   }, []);
 
-  const checkUpdates = async () => {
+  const checkDatabase = async () => {
     setDbBusy(true);
     setError(null);
+    setDbJustUpdated(false);
     try {
-      setUpdateInfo(await checkDbUpdates());
+      setDbStatus(await checkDbUpdate());
     } catch (cause) {
       setError(errorText(cause));
     } finally {
@@ -854,14 +900,16 @@ function SettingsSheet({
     }
   };
 
-  const downloadDb = async () => {
+  const updateDatabase = async () => {
     setDbBusy(true);
     setError(null);
+    setProgress(null);
     try {
-      await downloadFullDb();
-      setUpdateInfo(null);
+      const next = await downloadFullDatabase();
+      setDbStatus(null);
       setProgress(null);
-      onSaved(settings);
+      setDbJustUpdated(true);
+      onDbUpdated(next);
     } catch (cause) {
       setError(errorText(cause));
     } finally {
@@ -869,25 +917,77 @@ function SettingsSheet({
     }
   };
 
-  const resetManifest = async () => {
-    setDbBusy(true);
+  const checkApp = async () => {
+    setAppBusy(true);
+    setError(null);
+    setInstall(null);
     try {
-      const url = await setDbManifestUrl("");
-      setManifestUrl(url);
-      setManifestEdit(url);
+      setAppStatus(await checkAppUpdate());
     } catch (cause) {
       setError(errorText(cause));
     } finally {
-      setDbBusy(false);
+      setAppBusy(false);
     }
   };
 
-  const saveManifest = async () => {
+  const installApp = async () => {
+    if (!appStatus?.apk_download_url) return;
+    setAppBusy(true);
+    setError(null);
+    setAppProgress(null);
+    try {
+      setInstall(
+        await downloadAndInstallAppUpdate(
+          appStatus.apk_download_url,
+          appStatus.sha256_url,
+          appStatus.release_html_url
+        )
+      );
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setAppBusy(false);
+      setAppProgress(null);
+    }
+  };
+
+  const retryInstall = async () => {
+    setAppBusy(true);
+    setError(null);
+    try {
+      setInstall(await installDownloadedUpdate());
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setAppBusy(false);
+    }
+  };
+
+  const saveSources = async () => {
     setDbBusy(true);
     try {
       const url = await setDbManifestUrl(manifestEdit);
+      const resolvedRepo = await setAppRepo(repoEdit);
       setManifestUrl(url);
       setManifestEdit(url);
+      setRepo(resolvedRepo);
+      setRepoEdit(resolvedRepo);
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setDbBusy(false);
+    }
+  };
+
+  const resetSources = async () => {
+    setDbBusy(true);
+    try {
+      const url = await setDbManifestUrl("");
+      const defaultRepo = await setAppRepo("");
+      setManifestUrl(url);
+      setManifestEdit(url);
+      setRepo(defaultRepo);
+      setRepoEdit(defaultRepo);
     } catch (cause) {
       setError(errorText(cause));
     } finally {
@@ -1018,38 +1118,151 @@ function SettingsSheet({
           </button>
         </div>
 
+        <h2 className="section-title">Updates</h2>
+
         <div className="card">
-          <p className="label">Offline database</p>
+          <div className="row">
+            <p className="label">Medicine database</p>
+            <span
+              className={`badge ${
+                dbStatus?.update_available
+                  ? "badge-new"
+                  : dbStatus || dbJustUpdated
+                    ? "badge-ok"
+                    : ""
+              }`}
+            >
+              {dbStatus?.update_available
+                ? "Update ready"
+                : dbStatus || dbJustUpdated
+                  ? "Up to date"
+                  : "Offline"}
+            </span>
+          </div>
           <p className="value small">
             {stats
-              ? `${stats.brands.toLocaleString("en-IN")} brands · ${stats.aliases.toLocaleString("en-IN")} aliases · ${stats.generics} generics`
+              ? `${stats.brands.toLocaleString("en-IN")} brands · ${stats.generics} generics`
               : "Loading…"}
           </p>
-          <p className="hint">Version {stats?.version ?? "—"}</p>
-          {progress && (
-            <p className="hint">
-              Downloading {progress.percent}% ({progress.downloaded.toLocaleString("en-IN")} /{" "}
-              {progress.total.toLocaleString("en-IN")} bytes)
-            </p>
+          <p className="hint">
+            Version {stats?.version ?? "—"}
+            {dbStatus?.is_seed_only ? " · seed database" : ""}
+          </p>
+
+          {dbStatus?.update_available && (
+            <>
+              <p className="value small">New: {dbStatus.latest_version}</p>
+              <p className="hint">
+                {dbStatus.brand_count.toLocaleString("en-IN")} brands ·{" "}
+                {megabytes(dbStatus.compressed_bytes)} download
+              </p>
+            </>
           )}
-          {updateInfo && (
-            <p className="value small">Update available: {updateInfo.version}</p>
+          {(dbStatus || dbJustUpdated) && !dbStatus?.update_available && (
+            <p className="hint ok-text">Database is up to date.</p>
           )}
-          <div className="row-2">
-            <button className="secondary" onClick={checkUpdates} disabled={dbBusy}>
-              Check Updates
+
+          {progress && dbBusy && (
+            <>
+              <div className="progress-track">
+                <div className="progress-fill" style={{ width: `${progress.percent}%` }} />
+              </div>
+              <p className="hint">
+                {STAGE_TEXT[progress.stage] ?? progress.stage} {progress.percent}%
+              </p>
+            </>
+          )}
+
+          {dbStatus?.update_available ? (
+            <button className="primary" onClick={updateDatabase} disabled={dbBusy}>
+              {dbBusy ? "Updating…" : "Update Database Now"}
             </button>
-            <button className="primary" onClick={downloadDb} disabled={dbBusy}>
-              {dbBusy ? "Working…" : "Download Full DB"}
+          ) : (
+            <button className="secondary" onClick={checkDatabase} disabled={dbBusy}>
+              {dbBusy ? "Checking…" : "Check & Update Database"}
             </button>
-          </div>
-          <button className="secondary" onClick={onOfflineSearch}>
+          )}
+          <button className="link" onClick={onOfflineSearch}>
             Open Offline Search
           </button>
         </div>
 
+        <div className="card">
+          <div className="row">
+            <p className="label">App software</p>
+            {appStatus && (
+              <span className={`badge ${appStatus.update_available ? "badge-new" : "badge-ok"}`}>
+                {appStatus.update_available ? "Update ready" : "Up to date"}
+              </span>
+            )}
+          </div>
+          <p className="value small">DawaLens{appVersion ? ` v${appVersion}` : ""}</p>
+
+          {appStatus && !appStatus.update_available && (
+            <p className="hint ok-text">App is up to date.</p>
+          )}
+
+          {appStatus?.update_available && (
+            <>
+              <p className="value small">
+                New version v{appStatus.latest_version}
+                {appStatus.apk_size_bytes ? ` · ${megabytes(appStatus.apk_size_bytes)}` : ""}
+              </p>
+              {appStatus.release_notes && (
+                <p className="notes">{appStatus.release_notes}</p>
+              )}
+              {appProgress && appBusy && (
+                <>
+                  <div className="progress-track">
+                    <div
+                      className="progress-fill"
+                      style={{ width: `${appProgress.percent}%` }}
+                    />
+                  </div>
+                  <p className="hint">
+                    {STAGE_TEXT[appProgress.stage] ?? appProgress.stage} {appProgress.percent}%
+                  </p>
+                </>
+              )}
+              <button className="primary" onClick={installApp} disabled={appBusy}>
+                {appBusy ? "Working…" : "Download & Install Update"}
+              </button>
+            </>
+          )}
+
+          {install?.status === "permission_required" && (
+            <div className="card warn">
+              <p className="value small">
+                Enable “Allow from this source” in Android Settings, then return and tap
+                Install Update.
+              </p>
+              <button className="secondary" onClick={retryInstall} disabled={appBusy}>
+                Install Downloaded Update
+              </button>
+            </div>
+          )}
+          {install?.status === "installer_launched" && (
+            <p className="hint">Android installer opened. Follow the prompt to finish.</p>
+          )}
+          {install?.status === "open_browser" && (
+            <p className="hint">Direct install is not possible here. Release page: {install.url}</p>
+          )}
+
+          {!appStatus && (
+            <button className="secondary" onClick={checkApp} disabled={appBusy}>
+              {appBusy ? "Checking…" : "Check for App Update"}
+            </button>
+          )}
+          {appStatus && (
+            <button className="link" onClick={checkApp} disabled={appBusy}>
+              Check Again
+            </button>
+          )}
+        </div>
+
         <details className="card advanced">
-          <summary>Manifest URL</summary>
+          <summary>Advanced: update sources</summary>
+          <p className="label">Database manifest URL</p>
           <input
             className="input"
             value={manifestEdit}
@@ -1058,12 +1271,22 @@ function SettingsSheet({
             onChange={(event) => setManifestEdit(event.target.value)}
           />
           <p className="hint mono">{manifestUrl}</p>
+          <p className="label">App GitHub repo (owner/repo)</p>
+          <input
+            className="input"
+            value={repoEdit}
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="owner/repo"
+            onChange={(event) => setRepoEdit(event.target.value)}
+          />
+          <p className="hint mono">{repo}</p>
           <div className="row-2">
-            <button className="secondary" onClick={saveManifest} disabled={dbBusy}>
-              Save URL
+            <button className="secondary" onClick={saveSources} disabled={dbBusy}>
+              Save
             </button>
-            <button className="secondary" onClick={resetManifest} disabled={dbBusy}>
-              Reset to Default
+            <button className="secondary" onClick={resetSources} disabled={dbBusy}>
+              Reset to Defaults
             </button>
           </div>
         </details>
