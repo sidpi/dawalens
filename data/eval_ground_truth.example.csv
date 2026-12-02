@@ -1,14 +1,19 @@
 filename,expected_brand,expected_canonical_salt,expected_release_type,photo_type
-telma40_front.jpg,Telma 40,Telmisartan 40mg,IR,full
-telma_h_front.jpg,Telma-H,Telmisartan 40mg + Hydrochlorothiazide 12.5mg,IR,full
-telma_h_back.jpg,Telma-H,Telmisartan 40mg + Hydrochlorothiazide 12.5mg,IR,foil_back
-telma40_cut.jpg,Telma 40,Telmisartan 40mg,IR,cut_strip
-glycomet500sr_front.jpg,Glycomet 500 SR,Metformin HCl 500mg,SR,full
-glycomet_gp2_front.jpg,Glycomet-GP 2,Metformin HCl 500mg + Glimepiride 2mg,SR,full
-glycomet_gp2_dim.jpg,Glycomet-GP 2,Metformin HCl 500mg + Glimepiride 2mg,SR,dim_light
-glycomet500sr_cut.jpg,Glycomet 500 SR,Metformin HCl 500mg,SR,cut_strip
-calpol500_front.jpg,Calpol 500,Paracetamol 500mg,IR,full
-calpol500_dim.jpg,Calpol 500,Paracetamol 500mg,IR,dim_light
-shelcal500_back.jpg,Shelcal 500,Calcium Carbonate 500mg + Vitamin D3 250IU,IR,foil_back
-augmentin625_cut.jpg,Augmentin 625 Duo,Amoxicillin 500mg + Clavulanic Acid 125mg,IR,cut_strip
-thyronorm50_front.jpg,Thyronorm 50,Levothyroxine Sodium 50mcg,IR,full
+telma40_front.jpg,Telma 40,Telmisartan 40mg,IR,clean_full
+telma_h_front.jpg,Telma-H,Telmisartan 40mg + Hydrochlorothiazide 12.5mg,IR,clean_full
+telma_h_back.jpg,Telma-H,Telmisartan 40mg + Hydrochlorothiazide 12.5mg,IR,clean_full
+telma40_cut.jpg,Telma 40,Telmisartan 40mg,IR,torn_cut
+telma40_cut_front.jpg;telma40_cut_back.jpg,Telma 40,Telmisartan 40mg,IR,torn_cut
+glycomet500sr_front.jpg,Glycomet 500 SR,Metformin HCl 500mg,SR,clean_full
+glycomet_gp2_front.jpg,Glycomet-GP 2,Metformin HCl 500mg + Glimepiride 2mg,SR,clean_full
+glycomet_gp2_dim.jpg,Glycomet-GP 2,Metformin HCl 500mg + Glimepiride 2mg,SR,poor_light
+glycomet_gp2_glare.jpg,Glycomet-GP 2,Metformin HCl 500mg + Glimepiride 2mg,SR,glare_foil
+glycomet500sr_cut.jpg,Glycomet 500 SR,Metformin HCl 500mg,SR,torn_cut
+calpol500_front.jpg,Calpol 500,Paracetamol 500mg,IR,clean_full
+calpol500_dim.jpg,Calpol 500,Paracetamol 500mg,IR,poor_light
+calpol500_glare.jpg,Calpol 500,Paracetamol 500mg,IR,glare_foil
+shelcal500_back.jpg,Shelcal 500,Calcium Carbonate 500mg + Vitamin D3 250IU,IR,poor_light
+augmentin625_cut.jpg,Augmentin 625 Duo,Amoxicillin 500mg + Clavulanic Acid 125mg,IR,torn_cut
+thyronorm50_front.jpg,Thyronorm 50,Levothyroxine Sodium 50mcg,IR,clean_full
+blank_strip.jpg,,, ,unreadable_negative
+blurred_table.jpg,,, ,unreadable_negative

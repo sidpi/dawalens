@@ -359,6 +359,11 @@ button.capture {
   background: #1f2937;
 }
 
+/* Amber coaching banner: white text on #92400e is 7.6:1 (WCAG AAA). */
+.tone-notsure {
+  background: #92400e;
+}
+
 button.listen {
   min-height: 68px;
   font-size: 22px;
@@ -461,6 +466,39 @@ button.listen {
   object-fit: cover;
   border-radius: 14px;
   border: 2px solid var(--line);
+}
+
+.notsure-photo {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: flex-start;
+}
+
+.notsure-photo .badge {
+  position: relative;
+  margin-top: -34px;
+  margin-left: 10px;
+}
+
+.session-pill {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 14px;
+  background: #e0f2e9;
+  border: 2px solid #0a5c34;
+  font-size: 18px;
+  font-weight: 700;
+  color: #063d22;
+}
+
+.session-pill img {
+  width: 48px;
+  height: 48px;
+  object-fit: cover;
+  border-radius: 8px;
 }
 
 .tips {

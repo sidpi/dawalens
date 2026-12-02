@@ -12,6 +12,8 @@ path = "src/main.rs"
 core-matcher = { path = "../core-matcher" }
 rusqlite.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 csv.workspace = true
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 clap.workspace = true
 tokio = { version = "1", features = ["rt", "time"] }

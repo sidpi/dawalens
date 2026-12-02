@@ -70,11 +70,12 @@ export async function analyzeStrip(
 
 /**
  * Opens the in-app camera. Resolves with a base64 JPEG, or `null` when the
- * user closed the camera without taking a photo.
+ * user closed the camera without taking a photo. `preferTorch` starts the
+ * viewfinder with the torch on (the "Too Dark" coaching action).
  */
-export async function capturePhoto(): Promise<string | null> {
+export async function capturePhoto(preferTorch = false): Promise<string | null> {
   if (!isTauri()) return null;
-  return (await invoke<string | null>("capture_photo")) ?? null;
+  return (await invoke<string | null>("capture_photo", { preferTorch })) ?? null;
 }
 
 export async function searchMedicine(query: string): Promise<MedicineSummary[]> {

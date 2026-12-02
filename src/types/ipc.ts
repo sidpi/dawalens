@@ -50,6 +50,8 @@ export type ResolutionStatus =
   | {
       Verified: { medicine: Medicine | null; generic_alternative: GenericMatch | null };
     }
+  /** The zero-guess path; `reason` is itself a tagged union (see below). */
+  | { NotSure: NotSureInfo }
   | {
       NotInDatabase: {
         extracted_brand: string | null;
@@ -57,6 +59,62 @@ export type ResolutionStatus =
         strengths: string[];
       };
     };
+
+/** Mirrors `NotSureReason` (`#[serde(tag = "reason")]`) in models.rs. */
+export type NotSureReason =
+  | { reason: "too_dark" }
+  | { reason: "heavy_glare" }
+  | { reason: "blurry_or_too_far" }
+  | { reason: "torn_strip_ambiguous"; possible_variants: string[] }
+  | { reason: "conflicting_photos"; summary: string }
+  | { reason: "low_confidence"; partial_text_seen: string | null }
+  | {
+      reason: "not_in_database";
+      extracted_brand: string | null;
+      extracted_salts: string[];
+    };
+
+export type RecommendedAction =
+  | "enable_torch_and_retake"
+  | "disable_flash_and_tilt"
+  | "hold_steady_retake"
+  | "add_back_photo"
+  | "fresh_scan";
+
+export type NotSureInfo = {
+  reason: NotSureReason;
+  headline_en: string;
+  coaching_tip_en: string;
+  headline_localized: string | null;
+  coaching_tip_localized: string | null;
+  recommended_action: RecommendedAction;
+  can_append_photo: boolean;
+  /** Present for local pre-API photo rejections. */
+  metrics: ImageQualityMetrics | null;
+};
+
+/** On-device quality metrics (mirrors `image_quality::ImageQualityMetrics`). */
+export type ImageQualityMetrics = {
+  mean_luma: number;
+  dark_pixel_ratio: number;
+  glare_pixel_ratio: number;
+  sharpness_score: number;
+  glare_blob_ratio: number;
+};
+
+export type PhotoDiagnostics = {
+  index: number;
+  metrics: ImageQualityMetrics;
+  was_enhanced: boolean;
+  gate: string;
+};
+
+export type ScanDiagnostics = {
+  photos: PhotoDiagnostics[];
+  was_enhanced: boolean;
+  pre_api_rejected: boolean;
+  gate_ms: number;
+};
 
 export type ScoreDebug = { brand_name: string; score: number };
 
@@ -70,6 +128,8 @@ export type ScanResult = {
   fallback_attempts: number;
   extracted: StripExtraction | null;
   top_scores: ScoreDebug[];
+  identified_by_salt_only: boolean;
+  diagnostics: ScanDiagnostics | null;
 };
 
 /** `search_medicine_manual` returns the 6-field `MedicineSummary`, not `Medicine`. */

@@ -4,8 +4,10 @@ use std::collections::HashSet;
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
+use crate::guidance::build_not_sure;
 use crate::models::{
-    GenericMatch, Medicine, ResolutionStatus, ScanResult, ScoreDebug, StripExtraction,
+    GenericMatch, Medicine, NotSureReason, ResolutionStatus, ScanResult, ScoreDebug,
+    StripExtraction,
 };
 use crate::normalizer::{
     brand_core_alias, canonical_salt, compact_brand, join_key, normalize_brand, release_marker,
@@ -425,97 +427,188 @@ fn scan(
         fallback_attempts: 0,
         extracted,
         top_scores,
+        identified_by_salt_only: false,
+        diagnostics: None,
     }
 }
 
-fn retake(tip: &str) -> ScanResult {
-    scan(
-        ResolutionStatus::RetakeRequired { tip: tip.to_string() },
-        None,
-        None,
-        None,
-        Vec::new(),
-    )
-}
-
-fn not_in_database(
-    extraction: &StripExtraction,
+/// The zero-guess answer: English copy plus the bundled offline translation.
+/// The pipeline fills `headline_localized` for the selected language.
+fn not_sure(
+    reason: NotSureReason,
+    extraction: Option<StripExtraction>,
     top_scores: Vec<ScoreDebug>,
 ) -> ScanResult {
-    scan(
-        ResolutionStatus::NotInDatabase {
+    let info = build_not_sure(reason, "en", None);
+    scan(ResolutionStatus::NotSure(info), None, None, extraction, top_scores)
+}
+
+fn not_in_database(extraction: &StripExtraction, top_scores: Vec<ScoreDebug>) -> ScanResult {
+    not_sure(
+        NotSureReason::NotInDatabase {
             extracted_brand: extraction.brand_text.clone(),
             extracted_salts: extraction.salt_text.clone().unwrap_or_default(),
-            strengths: extraction.strengths.clone(),
         },
-        None,
-        None,
         Some(extraction.clone()),
         top_scores,
     )
 }
 
-/// Resolve one photo or merged front+back photos against medicines.db.
-pub fn resolve(conn: &Connection, extractions: &[StripExtraction]) -> Result<ScanResult> {
-    let brand_text = extractions
+/// True when two photos read active ingredients that share nothing at all.
+/// That is a different medicine, not a torn-strip hand-off, so it must abstain.
+fn conflicting_photo_summary(extractions: &[StripExtraction]) -> Option<String> {
+    let sets: Vec<(usize, HashSet<String>)> = extractions
         .iter()
-        .filter_map(|e| e.brand_text.as_deref())
-        .filter(|value| !value.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    let salt_texts: Vec<String> = extractions
-        .iter()
-        .filter_map(|e| e.salt_text.as_deref())
-        .flatten()
-        .filter(|value| !value.trim().is_empty())
-        .map(|value| value.clone())
+        .enumerate()
+        .filter_map(|(index, extraction)| {
+            let mut ingredients = extracted_ingredients(
+                &extraction.salt_text.clone().unwrap_or_default(),
+            );
+            if ingredients.is_empty() {
+                if let Some(composition) = &extraction.composition_text {
+                    ingredients = extracted_ingredients(&[composition.clone()]);
+                }
+            }
+            if ingredients.is_empty() {
+                None
+            } else {
+                Some((index, ingredients))
+            }
+        })
         .collect();
-    let strengths: Vec<String> = extractions
-        .iter()
-        .flat_map(|e| e.strengths.iter())
-        .filter(|value| !value.trim().is_empty())
-        .cloned()
-        .collect();
-    let composition_text = {
-        let printed = extractions
-            .iter()
-            .filter_map(|e| e.composition_text.as_deref())
-            .filter(|value| !value.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        if printed.is_empty() {
-            let mut parts = salt_texts.clone();
-            parts.extend(strengths.clone());
-            parts.join(" ")
-        } else {
-            printed
+    for left in 0..sets.len() {
+        for right in left + 1..sets.len() {
+            if sets[left].1.is_disjoint(&sets[right].1) {
+                return Some(format!(
+                    "Photo {} and Photo {} disagree on active salt.",
+                    sets[left].0 + 1,
+                    sets[right].0 + 1
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Merge up to three photos, letting the most confident read lead: its brand
+/// text comes first and its confidence represents the session. Empty or
+/// unreadable sides contribute nothing instead of dragging the result down.
+fn merge_extractions(extractions: &[StripExtraction]) -> StripExtraction {
+    let mut ordered: Vec<&StripExtraction> = extractions.iter().collect();
+    ordered.sort_by(|left, right| {
+        right
+            .confidence
+            .partial_cmp(&left.confidence)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mut brands: Vec<String> = Vec::new();
+    let mut compositions: Vec<String> = Vec::new();
+    let mut salts: Vec<String> = Vec::new();
+    let mut strengths: Vec<String> = Vec::new();
+    let push_unique = |target: &mut Vec<String>, value: &str| {
+        let trimmed = value.trim();
+        if !trimmed.is_empty()
+            && !target
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            target.push(trimmed.to_string());
         }
     };
-    let merged = StripExtraction {
-        brand_text: if brand_text.is_empty() { None } else { Some(brand_text.clone()) },
-        composition_text: if composition_text.is_empty() { None } else { Some(composition_text.clone()) },
-        quality_issue: extractions
-            .iter()
-            .map(|e| e.quality_issue.as_str())
-            .find(|quality| *quality != "none")
-            .unwrap_or("none")
-            .to_string(),
-        confidence: extractions.iter().map(|e| e.confidence).fold(1.0_f64, f64::min),
-        is_cut_or_partial: extractions.iter().any(|e| e.is_cut_or_partial),
-        salt_text: if salt_texts.is_empty() { None } else { Some(salt_texts.clone()) },
-        strengths,
+    for extraction in &ordered {
+        if let Some(brand) = extraction.brand_text.as_deref() {
+            push_unique(&mut brands, brand);
+        }
+        if let Some(composition) = extraction.composition_text.as_deref() {
+            push_unique(&mut compositions, composition);
+        }
+        for salt in extraction.salt_text.clone().unwrap_or_default() {
+            push_unique(&mut salts, &salt);
+        }
+        for strength in &extraction.strengths {
+            push_unique(&mut strengths, strength);
+        }
+    }
+
+    // " + " keeps multi-salt compositions parseable by `canonical_salt`; a
+    // plain space would merge two ingredients into one bogus token.
+    let composition_text = if compositions.is_empty() {
+        let mut parts = salts.clone();
+        parts.extend(strengths.clone());
+        parts.join(" + ")
+    } else {
+        compositions.join(" + ")
     };
+    let readable: Vec<&&StripExtraction> = ordered.iter().filter(|e| e.has_text()).collect();
+    let confidence = if readable.is_empty() {
+        ordered
+            .iter()
+            .map(|e| e.confidence)
+            .fold(1.0_f64, f64::min)
+    } else {
+        readable
+            .iter()
+            .map(|e| e.confidence)
+            .fold(0.0_f64, f64::max)
+    };
+    let quality_issue = readable
+        .iter()
+        .map(|e| e.quality_issue.as_str())
+        .find(|quality| *quality != "none")
+        .or_else(|| ordered.iter().map(|e| e.quality_issue.as_str()).find(|q| *q != "none"))
+        .unwrap_or("none")
+        .to_string();
+
+    StripExtraction {
+        brand_text: if brands.is_empty() { None } else { Some(brands.join(" ")) },
+        composition_text: if composition_text.is_empty() {
+            None
+        } else {
+            Some(composition_text)
+        },
+        quality_issue,
+        confidence,
+        is_cut_or_partial: ordered.iter().any(|e| e.is_cut_or_partial),
+        salt_text: if salts.is_empty() { None } else { Some(salts) },
+        strengths,
+    }
+}
+
+/// Resolve one photo or merged front/back photos against medicines.db.
+///
+/// Never guesses: torn, conflicting, low-confidence and unknown strips all
+/// return `ResolutionStatus::NotSure` with coaching instead of a medicine.
+pub fn resolve(conn: &Connection, extractions: &[StripExtraction]) -> Result<ScanResult> {
+    if let Some(summary) = conflicting_photo_summary(extractions) {
+        let merged = merge_extractions(extractions);
+        return Ok(not_sure(
+            NotSureReason::ConflictingPhotos { summary },
+            Some(merged),
+            Vec::new(),
+        ));
+    }
+
+    let merged = merge_extractions(extractions);
+    let brand_text = merged.brand_text.clone().unwrap_or_default();
+    let composition_text = merged.composition_text.clone().unwrap_or_default();
+    let salt_texts = merged.salt_text.clone().unwrap_or_default();
     let quality_issue = merged.quality_issue.as_str();
     let confidence = merged.confidence;
 
-    if quality_issue != "none" && confidence < 0.55 {
-        return Ok(retake(
-            "Photo is blurry or cut off. Hold the strip flat in good light and photograph the full name and composition.",
+    // A blurred/glared read with nothing usable is answered locally.
+    if quality_issue != "none" && quality_issue != "cut_off" && confidence < 0.55 {
+        return Ok(not_sure(
+            NotSureReason::BlurryOrTooFar,
+            Some(merged),
+            Vec::new(),
         ));
     }
     if brand_text.trim().is_empty() && composition_text.trim().is_empty() {
-        return Ok(retake(
-            "Nothing readable on this photo. Show the front for the brand or the back for the composition.",
+        return Ok(not_sure(
+            NotSureReason::BlurryOrTooFar,
+            Some(merged),
+            Vec::new(),
         ));
     }
 
@@ -529,8 +622,10 @@ pub fn resolve(conn: &Connection, extractions: &[StripExtraction]) -> Result<Sca
         && brand_tokens.iter().all(|token| token.chars().count() < 3)
     {
         if quality_issue != "none" {
-            return Ok(retake(
-                "Only a short fragment is visible and the photo is unclear. Photograph the whole strip in good light.",
+            return Ok(not_sure(
+                NotSureReason::BlurryOrTooFar,
+                Some(merged),
+                Vec::new(),
             ));
         }
         return Ok(scan(
@@ -611,6 +706,46 @@ pub fn resolve(conn: &Connection, extractions: &[StripExtraction]) -> Result<Sca
         })
         .collect();
 
+    // Torn-strip suffix guard: a cut brand with no printed salt that matches
+    // several different compositions must ask for the back side, never pick.
+    if merged.is_cut_or_partial && salt_texts.is_empty() {
+        if let Some(top) = candidates.first() {
+            let mut variants = vec![top.brand_name.clone()];
+            let mut seen_salts = HashSet::new();
+            seen_salts.insert(top.canonical_salt_key.clone());
+            for candidate in candidates.iter().skip(1) {
+                let scores_close = (top.score - candidate.score).abs() < 0.18;
+                if scores_close && seen_salts.insert(candidate.canonical_salt_key.clone()) {
+                    variants.push(candidate.brand_name.clone());
+                }
+                if variants.len() >= 4 {
+                    break;
+                }
+            }
+            if variants.len() > 1 {
+                return Ok(not_sure(
+                    NotSureReason::TornStripAmbiguous {
+                        possible_variants: variants,
+                    },
+                    Some(merged),
+                    top_scores,
+                ));
+            }
+        }
+    }
+
+    // Calibrated confidence floor. A clearly printed salt on a torn foil back is
+    // allowed through (salt-only resolution), everything else abstains.
+    if confidence < 0.60 && salt_texts.is_empty() {
+        return Ok(not_sure(
+            NotSureReason::LowConfidence {
+                partial_text_seen: merged.brand_text.clone(),
+            },
+            Some(merged),
+            top_scores,
+        ));
+    }
+
     let competitor = candidates.first().and_then(|top| {
         candidates
             .iter()
@@ -654,7 +789,7 @@ pub fn resolve(conn: &Connection, extractions: &[StripExtraction]) -> Result<Sca
         } else {
             (None, None)
         };
-        return Ok(scan(
+        let mut result = scan(
             ResolutionStatus::Verified {
                 medicine,
                 generic_alternative: generic,
@@ -663,13 +798,22 @@ pub fn resolve(conn: &Connection, extractions: &[StripExtraction]) -> Result<Sca
             purpose,
             Some(merged),
             top_scores,
-        ));
+        );
+        result.identified_by_salt_only = true;
+        return Ok(result);
     }
 
-    // Hard Guard 1: never verify below the floor; fall back to strict salt-only.
+    // Hard Guard 1: never verify below the floor. With printed salt evidence the
+    // calibrated floor is 0.68; a brand-only read (or a torn fragment) keeps the
+    // 0.65 recovery floor, because its score has no salt term to lift it.
     let brand_only = salt_key.is_empty() && salt_texts.is_empty();
+    let verify_floor = if brand_only || merged.is_cut_or_partial {
+        0.65
+    } else {
+        0.68
+    };
     let top_ok = candidates.first().is_some_and(|top| {
-        if top.score < 0.65 {
+        if top.score < verify_floor {
             return false;
         }
         if brand_only && brand_similarity(&brand_text, &top.brand_name) < 0.60 {
@@ -692,7 +836,7 @@ pub fn resolve(conn: &Connection, extractions: &[StripExtraction]) -> Result<Sca
                 Some(medicine.plain_category.clone()),
                 Some(medicine.common_use_en.clone()),
             );
-            return Ok(scan(
+            let mut result = scan(
                 ResolutionStatus::Verified {
                     medicine: None,
                     generic_alternative: generic,
@@ -701,7 +845,9 @@ pub fn resolve(conn: &Connection, extractions: &[StripExtraction]) -> Result<Sca
                 purpose,
                 Some(merged),
                 top_scores,
-            ));
+            );
+            result.identified_by_salt_only = true;
+            return Ok(result);
         }
         return Ok(not_in_database(&merged, top_scores));
     }

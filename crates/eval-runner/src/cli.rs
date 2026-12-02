@@ -24,7 +24,11 @@ pub enum ProviderArg {
     after_help = "Example:\n  \
         cargo run -p eval-runner -- --images data/eval_images \\\n    \
         --ground-truth data/eval_ground_truth.example.csv --provider gemini\n\n\
-        The report is always printed to stdout; add --out report.md to keep it."
+        The report is always printed to stdout; add --out report.md and
+    \
+        --json-out report.json to keep it. Generate calibration photos first with
+    \
+        --synthesize-stress --stress-out data/eval_stress."
 )]
 pub struct Args {
     /// Folder holding the strip photos named in the ground-truth CSV.
@@ -62,6 +66,19 @@ pub struct Args {
     /// Also write the Markdown report to this path.
     #[arg(long)]
     pub out: Option<PathBuf>,
+
+    /// Also write the machine-readable JSON report to this path.
+    #[arg(long = "json-out")]
+    pub json_out: Option<PathBuf>,
+
+    /// Generate synthetic poor_light / glare_foil / blurry / torn_cut variants
+    /// from the photos in --images, then exit (no provider call is made).
+    #[arg(long = "synthesize-stress", default_value_t = false)]
+    pub synthesize_stress: bool,
+
+    /// Destination folder for --synthesize-stress variants.
+    #[arg(long = "stress-out")]
+    pub stress_out: Option<PathBuf>,
 }
 
 impl Args {

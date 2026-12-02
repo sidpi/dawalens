@@ -17,12 +17,23 @@ import app.tauri.plugin.Plugin
  * camera could not be used; a plain cancel resolves with `{}` so the UI can
  * simply stay where it is.
  */
+/** `preferTorch` comes from the Rust command; any malformed payload means off. */
+private class CaptureArgs {
+  var preferTorch: Boolean = false
+}
+
 @TauriPlugin
 class StripCameraPlugin(private val activity: Activity) : Plugin(activity) {
 
   @Command
   fun capture(invoke: Invoke) {
+    val preferTorch = try {
+      invoke.parseArgs(CaptureArgs::class.java).preferTorch
+    } catch (error: Exception) {
+      false
+    }
     val intent = Intent(activity, CameraCaptureActivity::class.java)
+    intent.putExtra(CameraCaptureActivity.EXTRA_PREFER_TORCH, preferTorch)
     startActivityForResult(invoke, intent, "onCaptured")
   }
 

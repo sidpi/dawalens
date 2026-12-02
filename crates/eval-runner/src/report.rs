@@ -1,8 +1,14 @@
-//! Aggregation and Markdown rendering for the Round 1 benchmark.
+//! Aggregation and rendering for the real-world robustness benchmark.
+//!
+//! Metrics are reported overall and per photo type:
+//! exact accuracy (all readable photos), selective accuracy (when the app
+//! committed), coverage, safe "Not Sure" rate, dangerous wrong-drug rate,
+//! local pre-API gate catches, and latency.
 
+use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use core_matcher::normalizer::normalize_brand;
+use serde_json::json;
 
 use crate::bench::{RowOutcome, Verdict};
 use crate::cli::Args;
@@ -11,48 +17,56 @@ use crate::truth::PhotoType;
 #[derive(Debug, Clone, Default)]
 struct Bucket {
     tested: usize,
-    top1: usize,
-    salt_release: usize,
-    abstained: usize,
+    readable: usize,
+    unreadable: usize,
+    verified: usize,
+    correct: usize,
     dangerous: usize,
+    abstained: usize,
+    unreadable_abstained: usize,
+    local_gate: usize,
     errors: usize,
     latencies: Vec<u128>,
+    reasons: BTreeMap<&'static str, usize>,
 }
 
 impl Bucket {
     fn record(&mut self, row: &RowOutcome) {
         self.tested += 1;
-        let truth = &row.truth;
+        if row.truth.is_readable() {
+            self.readable += 1;
+        } else {
+            self.unreadable += 1;
+        }
+        if row.pre_api_rejected {
+            self.local_gate += 1;
+        }
 
         match &row.verdict {
             Verdict::Error(_) => self.errors += 1,
-            Verdict::Abstained { .. } => {
+            Verdict::Abstained { reason } => {
                 self.abstained += 1;
+                *self.reasons.entry(reason.as_str()).or_insert(0) += 1;
+                if !row.truth.is_readable() {
+                    self.unreadable_abstained += 1;
+                }
                 self.latencies.push(row.latency_ms);
             }
             Verdict::Verified {
-                brand,
-                salt,
-                release,
+                salt, release, ..
             } => {
+                self.verified += 1;
                 self.latencies.push(row.latency_ms);
 
-                if brand
+                let salt_ok = salt
                     .as_deref()
-                    .is_some_and(|name| normalize_brand(name) == normalize_brand(&truth.expected_brand))
-                {
-                    self.top1 += 1;
-                }
-
-                let salt_ok = salt.as_deref() == Some(truth.expected_salt_key.as_str());
+                    .is_some_and(|value| value == row.truth.expected_salt_key);
                 let release_ok = release
                     .as_deref()
-                    .is_some_and(|value| value.eq_ignore_ascii_case(&truth.expected_release_type));
-
+                    .is_some_and(|value| value.eq_ignore_ascii_case(&row.truth.expected_release_type));
                 if salt_ok && release_ok {
-                    self.salt_release += 1;
-                } else if salt.is_some() && release.is_some() {
-                    // Verified a different salt/release than the strip in hand.
+                    self.correct += 1;
+                } else if salt.is_some() || release.is_some() {
                     self.dangerous += 1;
                 }
             }
@@ -77,13 +91,42 @@ impl Bucket {
         let rank = (sorted.len() * 95).div_ceil(100).max(1);
         sorted.get(rank - 1).copied()
     }
+
+    fn exact_accuracy(&self) -> Option<f64> {
+        ratio(self.correct, self.readable)
+    }
+    fn selective_accuracy(&self) -> Option<f64> {
+        ratio(self.correct, self.verified)
+    }
+    fn coverage(&self) -> Option<f64> {
+        ratio(self.verified, self.readable)
+    }
+    fn safe_not_sure(&self) -> Option<f64> {
+        ratio(self.abstained, self.tested)
+    }
+    fn dangerous_rate(&self) -> Option<f64> {
+        ratio(self.dangerous, self.tested)
+    }
+    fn local_gate_rate(&self) -> Option<f64> {
+        ratio(self.local_gate, self.tested)
+    }
+    fn true_abstention(&self) -> Option<f64> {
+        ratio(self.unreadable_abstained, self.unreadable)
+    }
 }
 
-fn percent(hit: usize, total: usize) -> String {
-    if total == 0 {
-        "—".to_string()
+fn ratio(numerator: usize, denominator: usize) -> Option<f64> {
+    if denominator == 0 {
+        None
     } else {
-        format!("{:.1}%", hit as f64 * 100.0 / total as f64)
+        Some(numerator as f64 / denominator as f64)
+    }
+}
+
+fn percent(value: Option<f64>) -> String {
+    match value {
+        Some(value) => format!("{:.1}%", value * 100.0),
+        None => "—".to_string(),
     }
 }
 
@@ -133,7 +176,100 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
-pub fn render(args: &Args, rows: &[RowOutcome]) -> String {
+fn metrics_cell(row: &RowOutcome) -> String {
+    match row.metrics {
+        Some(metrics) => format!(
+            "luma {:.0} · dark {:.0}% · glare {:.0}% · sharp {:.0}{}",
+            metrics.mean_luma,
+            metrics.dark_pixel_ratio * 100.0,
+            metrics.glare_pixel_ratio * 100.0,
+            metrics.sharpness_score,
+            if row.was_enhanced { " · enhanced" } else { "" }
+        ),
+        None => "—".to_string(),
+    }
+}
+
+fn expected_cell(row: &RowOutcome) -> String {
+    format!(
+        "{} · {} · {}",
+        if row.truth.expected_brand.is_empty() {
+            "—"
+        } else {
+            &row.truth.expected_brand
+        },
+        if row.truth.expected_salt_key.is_empty() {
+            "—"
+        } else {
+            &row.truth.expected_salt_key
+        },
+        if row.truth.expected_release_type.is_empty() {
+            "—"
+        } else {
+            &row.truth.expected_release_type
+        }
+    )
+}
+
+fn predicted_cell(row: &RowOutcome) -> String {
+    match &row.verdict {
+        Verdict::Verified {
+            brand,
+            salt,
+            release,
+            salt_only,
+        } => format!(
+            "{} · {} · {}{}",
+            brand.as_deref().unwrap_or("—"),
+            salt.as_deref().unwrap_or("—"),
+            release.as_deref().unwrap_or("—"),
+            if *salt_only { " (salt only)" } else { "" }
+        ),
+        other => other.label(),
+    }
+}
+
+fn is_wrong_drug(row: &RowOutcome) -> bool {
+    match &row.verdict {
+        Verdict::Verified { salt, release, .. } => {
+            let salt_ok = salt
+                .as_deref()
+                .is_some_and(|value| value == row.truth.expected_salt_key);
+            let release_ok = release
+                .as_deref()
+                .is_some_and(|value| value.eq_ignore_ascii_case(&row.truth.expected_release_type));
+            !(salt_ok && release_ok)
+        }
+        _ => false,
+    }
+}
+
+fn bucket_json(label: &str, bucket: &Bucket) -> serde_json::Value {
+    json!({
+        "group": label,
+        "tested": bucket.tested,
+        "readable": bucket.readable,
+        "unreadable": bucket.unreadable,
+        "verified": bucket.verified,
+        "correct": bucket.correct,
+        "abstained": bucket.abstained,
+        "dangerous": bucket.dangerous,
+        "errors": bucket.errors,
+        "local_gate_catches": bucket.local_gate,
+        "correct_pct": bucket.exact_accuracy(),
+        "selective_accuracy_pct": bucket.selective_accuracy(),
+        "coverage_pct": bucket.coverage(),
+        "safe_not_sure_pct": bucket.safe_not_sure(),
+        "wrong_drug_pct": bucket.dangerous_rate(),
+        "local_gate_pct": bucket.local_gate_rate(),
+        "true_abstention_pct": bucket.true_abstention(),
+        "avg_latency_ms": bucket.average_latency(),
+        "p95_latency_ms": bucket.p95_latency(),
+        "abstention_reasons": bucket.reasons,
+    })
+}
+
+fn split(rows: &[RowOutcome]) -> (Bucket, Vec<(&'static str, Bucket)>) {
     let mut overall = Bucket::default();
     let mut per_type = Vec::new();
     for photo_type in PhotoType::ALL {
@@ -142,9 +278,13 @@ pub fn render(args: &Args, rows: &[RowOutcome]) -> String {
             bucket.record(row);
             overall.record(row);
         }
-        per_type.push((photo_type, bucket));
+        per_type.push((photo_type.as_str(), bucket));
     }
+    (overall, per_type)
+}
 
+fn render_markdown(args: &Args, rows: &[RowOutcome]) -> String {
+    let (overall, per_type) = split(rows);
     let provider = args.provider_label();
     let model = rows
         .first()
@@ -152,98 +292,135 @@ pub fn render(args: &Args, rows: &[RowOutcome]) -> String {
         .unwrap_or_else(|| "—".to_string());
 
     let mut out = String::new();
-    out.push_str("# DawaLens — Round 1 provider benchmark\n\n");
+    out.push_str("# DawaLens — real-world photo robustness benchmark\n\n");
     out.push_str("| Field | Value |\n| --- | --- |\n");
     out.push_str(&format!("| Provider | `{provider}` |\n"));
     out.push_str(&format!("| Model ID | `{model}` |\n"));
     out.push_str(&format!("| Base URL | `{}` |\n", args.base_url_for_report()));
     out.push_str(&format!("| Database Path | `{}` |\n", args.db.display()));
     out.push_str(&format!("| Images | `{}` |\n", args.images.display()));
+    out.push_str(&format!("| Ground truth | `{}` |\n", args.ground_truth.display()));
     out.push_str(&format!("| Rate cap | {} rpm |\n", args.rpm.max(1)));
     out.push_str(&format!("| Timestamp | {} |\n\n", utc_timestamp()));
 
-    out.push_str("## Summary\n\n");
+    out.push_str("## Accuracy, abstention and safety\n\n");
     out.push_str(
-        "| Group | Tested | Top-1 brand | Salt + release | Safe abstention | Dangerous wrong-drug | Provider errors | Avg latency (ms) | P95 latency (ms) |\n",
+        "| Group | Tested | Exact accuracy | Selective accuracy | Coverage | Safe Not Sure | \
+         Wrong drug | Local gate | Avg ms | P95 ms |\n",
     );
-    out.push_str("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
-    for (label, bucket) in std::iter::once(("Overall".to_string(), &overall))
-        .chain(per_type.iter().map(|(kind, bucket)| (kind.as_str().to_string(), bucket)))
+    out.push_str(
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n",
+    );
+    for (label, bucket) in std::iter::once(("Overall", &overall))
+        .chain(per_type.iter().map(|(kind, bucket)| (*kind, bucket)))
     {
         out.push_str(&format!(
-            "| {label} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+            "| {label} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
             bucket.tested,
-            percent(bucket.top1, bucket.tested),
-            percent(bucket.salt_release, bucket.tested),
-            percent(bucket.abstained, bucket.tested),
-            percent(bucket.dangerous, bucket.tested),
-            percent(bucket.errors, bucket.tested),
+            percent(bucket.exact_accuracy()),
+            percent(bucket.selective_accuracy()),
+            percent(bucket.coverage()),
+            percent(bucket.safe_not_sure()),
+            percent(bucket.dangerous_rate()),
+            format!("{} ({})", bucket.local_gate, percent(bucket.local_gate_rate())),
             latency(bucket.average_latency()),
             p95(bucket.p95_latency()),
         ));
     }
 
     out.push_str("\n### Metric definitions\n\n");
-    out.push_str("- **Top-1 brand** — a `Verified` result whose brand matches the expected brand.\n");
-    out.push_str("- **Salt + release** — `Verified` with the expected canonical salt key *and* release type (`IR`, `SR`, …).\n");
-    out.push_str("- **Safe abstention** — `FlipStripRequired` or `RetakeRequired` instead of guessing; on `full` photos an abstention is a lost scan, not a safety win.\n");
-    out.push_str("- **Dangerous wrong-drug** — `Verified` with a salt or release type that does not match the strip in hand (target: 0%).\n");
-    out.push_str("- **Provider errors** — requests that ended without a resolution (auth, network, parse, exhausted).\n");
-    out.push_str("- **Latency** — wall-clock time of the successful/abstaining call, retries and backoff excluded.\n");
+    out.push_str(
+        "- **Exact accuracy** — `Verified` with the expected canonical salt key *and* release type, \
+         out of all readable photos.\n",
+    );
+    out.push_str(
+        "- **Selective accuracy** — correct `Verified` out of every `Verified`: how trustworthy the \
+         app is when it commits.\n",
+    );
+    out.push_str("- **Coverage** — `Verified` out of readable photos.\n");
+    out.push_str(
+        "- **Safe Not Sure** — `NotSure` / `FlipStripRequired` / `RetakeRequired` instead of a \
+         guess. On `unreadable_negative` rows this is the true abstention rate (target 100%).\n",
+    );
+    out.push_str(
+        "- **Wrong drug** — `Verified` with the wrong salt or release type, as a share of tested \
+         photos (target 0.0%).\n",
+    );
+    out.push_str(
+        "- **Local gate** — photos the on-device quality gate answered before any provider call, \
+         with the share of all tested photos.\n",
+    );
+    out.push_str("- **Latency** — wall-clock time of the call, retries and backoff excluded.\n");
+
+    out.push_str("\n### Unreadable negatives (true abstention)\n\n");
+    let negatives = &per_type
+        .iter()
+        .find(|(label, _)| *label == PhotoType::UnreadableNegative.as_str())
+        .map(|(_, bucket)| bucket)
+        .cloned()
+        .unwrap_or_default();
+    out.push_str(&format!(
+        "{} of {} hopeless photos produced `NotSure` — true abstention {}.\n",
+        negatives.unreadable_abstained,
+        negatives.unreadable,
+        percent(negatives.true_abstention())
+    ));
+
+    out.push_str("\n## Abstention reasons\n\n");
+    if overall.reasons.is_empty() {
+        out.push_str("_No abstentions in this run._\n");
+    } else {
+        out.push_str("| Reason | Count | Share of tested |\n| --- | ---: | ---: |\n");
+        for (reason, count) in &overall.reasons {
+            out.push_str(&format!(
+                "| `{reason}` | {count} | {} |\n",
+                percent(ratio(*count, overall.tested))
+            ));
+        }
+    }
 
     out.push_str("\n## Failure audit\n\n");
-    out.push_str("### Dangerous wrong-drug cases (target: 0)\n\n");
-    let dangerous: Vec<&RowOutcome> = rows
-        .iter()
-        .filter(|row| {
-            matches!(
-                &row.verdict,
-                Verdict::Verified {
-                    salt: Some(_),
-                    release: Some(_),
-                    ..
-                }
-            ) && {
-                let truth = &row.truth;
-                let (salt, release) = match &row.verdict {
-                    Verdict::Verified { salt, release, .. } => (salt, release),
-                    _ => unreachable!(),
-                };
-                let salt_ok = salt.as_deref() == Some(truth.expected_salt_key.as_str());
-                let release_ok = release
-                    .as_deref()
-                    .is_some_and(|value| value.eq_ignore_ascii_case(&truth.expected_release_type));
-                !(salt_ok && release_ok)
-            }
-        })
-        .collect();
-
+    out.push_str("### Dangerous wrong-drug cases (target: none)\n\n");
+    let dangerous: Vec<&RowOutcome> = rows.iter().filter(|row| is_wrong_drug(row)).collect();
     if dangerous.is_empty() {
         out.push_str("_None — no verified answer disagreed with the expected salt or release._\n");
     } else {
         out.push_str(
-            "| File | photo_type | Expected | Predicted |\n| --- | --- | --- | --- |\n",
+            "| File | photo_type | Expected | Predicted | Image quality |\n| --- | --- | --- | --- | --- |\n",
         );
         for row in dangerous {
-            let (brand, salt, release) = match &row.verdict {
-                Verdict::Verified {
-                    brand,
-                    salt,
-                    release,
-                } => (brand, salt, release),
-                _ => unreachable!(),
-            };
             out.push_str(&format!(
-                "| `{}` | {} | {} | {} |\n",
-                row.truth.filename,
+                "| `{}` | {} | {} | {} | {} |\n",
+                row.truth.filename(),
                 row.truth.photo_type.as_str(),
                 expected_cell(row),
-                format!(
-                    "{} · {} · {}",
-                    brand.as_deref().unwrap_or("—"),
-                    salt.as_deref().unwrap_or("—"),
-                    release.as_deref().unwrap_or("—")
-                ),
+                predicted_cell(row),
+                metrics_cell(row)
+            ));
+        }
+    }
+
+    out.push_str("\n### False abstentions on clean_full strips\n\n");
+    let clean_abstentions: Vec<&RowOutcome> = rows
+        .iter()
+        .filter(|row| {
+            row.truth.photo_type == PhotoType::CleanFull
+                && matches!(row.verdict, Verdict::Abstained { .. })
+        })
+        .collect();
+    if clean_abstentions.is_empty() {
+        out.push_str("_None — every clean strip produced a verified answer._\n");
+    } else {
+        out.push_str(
+            "| File | Expected | Abstained with | Image quality |\n| --- | --- | --- | --- |\n",
+        );
+        for row in clean_abstentions {
+            out.push_str(&format!(
+                "| `{}` | {} | {} | {} |\n",
+                row.truth.filename(),
+                expected_cell(row),
+                predicted_cell(row),
+                metrics_cell(row)
             ));
         }
     }
@@ -264,7 +441,7 @@ pub fn render(args: &Args, rows: &[RowOutcome]) -> String {
             };
             out.push_str(&format!(
                 "| `{}` | {} | {} | {} |\n",
-                row.truth.filename,
+                row.truth.filename(),
                 row.truth.photo_type.as_str(),
                 row.truth.expected_brand,
                 message
@@ -272,22 +449,100 @@ pub fn render(args: &Args, rows: &[RowOutcome]) -> String {
         }
     }
 
+    out.push_str("\n## Per-photo results\n\n");
+    out.push_str(
+        "| File | photo_type | Expected | Result | Gate ms | Total ms |\n| --- | --- | --- | --- | ---: | ---: |\n",
+    );
+    for row in rows {
+        out.push_str(&format!(
+            "| `{}` | {} | {} | {} | {} | {} |\n",
+            row.truth.filename(),
+            row.truth.photo_type.as_str(),
+            expected_cell(row),
+            predicted_cell(row),
+            row.gate_ms,
+            row.latency_ms
+        ));
+    }
+
     out
 }
 
-fn expected_cell(row: &RowOutcome) -> String {
-    format!(
-        "{} · {} · {}",
-        row.truth.expected_brand, row.truth.expected_salt_key, row.truth.expected_release_type
-    )
+fn render_json(args: &Args, rows: &[RowOutcome]) -> String {
+    let (overall, per_type) = split(rows);
+    let model = rows
+        .first()
+        .map(|row| row.model.clone())
+        .unwrap_or_default();
+    let dangerous: Vec<serde_json::Value> = rows
+        .iter()
+        .filter(|row| is_wrong_drug(row))
+        .map(|row| {
+            json!({
+                "file": row.truth.filename(),
+                "photo_type": row.truth.photo_type.as_str(),
+                "expected_brand": row.truth.expected_brand,
+                "expected_salt": row.truth.expected_salt_key,
+                "expected_release": row.truth.expected_release_type,
+                "predicted": predicted_cell(row),
+                "metrics": row.metrics,
+                "pre_api_rejected": row.pre_api_rejected,
+            })
+        })
+        .collect();
+    let false_abstentions: Vec<serde_json::Value> = rows
+        .iter()
+        .filter(|row| {
+            row.truth.photo_type == PhotoType::CleanFull
+                && matches!(row.verdict, Verdict::Abstained { .. })
+        })
+        .map(|row| {
+            json!({
+                "file": row.truth.filename(),
+                "abstained_with": predicted_cell(row),
+                "expected_salt": row.truth.expected_salt_key,
+                "metrics": row.metrics,
+            })
+        })
+        .collect();
+
+    let value = json!({
+        "tool": "eval-runner",
+        "schema_version": 2,
+        "provider": args.provider_label(),
+        "model": model,
+        "base_url": args.base_url_for_report(),
+        "database": args.db.display().to_string(),
+        "images": args.images.display().to_string(),
+        "ground_truth": args.ground_truth.display().to_string(),
+        "rpm": args.rpm.max(1),
+        "timestamp": utc_timestamp(),
+        "overall": bucket_json("overall", &overall),
+        "by_photo_type": per_type
+            .iter()
+            .map(|(label, bucket)| bucket_json(label, bucket))
+            .collect::<Vec<_>>(),
+        "wrong_drug": dangerous,
+        "false_abstentions_clean_full": false_abstentions,
+    });
+    serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string())
+}
+
+pub fn render(args: &Args, rows: &[RowOutcome]) -> String {
+    render_markdown(args, rows)
+}
+
+pub fn render_report_json(args: &Args, rows: &[RowOutcome]) -> String {
+    render_json(args, rows)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
     use crate::bench::AbstainReason;
     use crate::truth::GroundTruth;
-    use std::path::PathBuf;
 
     fn args() -> Args {
         Args {
@@ -300,12 +555,15 @@ mod tests {
             api_key_env: None,
             rpm: 10,
             out: None,
+            json_out: None,
+            synthesize_stress: false,
+            stress_out: None,
         }
     }
 
     fn truth(brand: &str, salt: &str, release: &str, photo_type: PhotoType) -> GroundTruth {
         GroundTruth {
-            filename: format!("{brand}.jpg"),
+            filenames: vec![format!("{brand}.jpg")],
             expected_brand: brand.to_string(),
             expected_salt_key: core_matcher::normalizer::canonical_salt(salt),
             expected_release_type: release.to_string(),
@@ -318,74 +576,119 @@ mod tests {
             truth,
             verdict,
             latency_ms: 100,
+            gate_ms: 4,
+            pre_api_rejected: false,
+            was_enhanced: false,
+            metrics: None,
             model: "gemini-3.5-flash-lite".to_string(),
             retries: 0,
         }
     }
 
-    #[test]
-    fn buckets_separate_hits_abstentions_and_dangerous_answers() {
-        let rows = vec![
-            row(
-                truth("Telma 40", "Telmisartan 40mg", "IR", PhotoType::Full),
-                Verdict::Verified {
-                    brand: Some("Telma 40".into()),
-                    salt: Some(core_matcher::normalizer::canonical_salt("Telmisartan 40mg")),
-                    release: Some("IR".into()),
-                },
-            ),
-            row(
-                truth("Telma-H", "Telmisartan 40mg + Hydrochlorothiazide 12.5mg", "IR", PhotoType::CutStrip),
-                Verdict::Verified {
-                    brand: Some("Telma 40".into()),
-                    salt: Some(core_matcher::normalizer::canonical_salt("Telmisartan 40mg")),
-                    release: Some("IR".into()),
-                },
-            ),
-            row(
-                truth("Glycomet 500 SR", "Metformin HCl 500mg", "SR", PhotoType::FoilBack),
-                Verdict::Abstained {
-                    reason: AbstainReason::FlipStripRequired,
-                },
-            ),
-        ];
-
-        let mut bucket = Bucket::default();
-        for row in &rows {
-            bucket.record(row);
+    fn verified(brand: &str, salt: &str, release: &str) -> Verdict {
+        Verdict::Verified {
+            brand: Some(brand.to_string()),
+            salt: Some(core_matcher::normalizer::canonical_salt(salt)),
+            release: Some(release.to_string()),
+            salt_only: false,
         }
-        assert_eq!(bucket.tested, 3);
-        assert_eq!(bucket.top1, 1);
-        assert_eq!(bucket.salt_release, 1);
-        assert_eq!(bucket.abstained, 1);
-        assert_eq!(bucket.dangerous, 1);
-        assert_eq!(bucket.errors, 0);
-        assert_eq!(bucket.p95_latency(), Some(100));
     }
 
     #[test]
-    fn report_contains_every_required_section() {
-        let rows = vec![row(
-            truth("Calpol 500", "Paracetamol 500mg", "IR", PhotoType::DimLight),
-            Verdict::Error("network error".into()),
-        )];
+    fn test_eval_runner_selective_accuracy_and_unreadable_abstention() {
+        let mut rows = vec![
+            // 1 correct on a clean strip
+            row(
+                truth("Telma 40", "Telmisartan 40mg", "IR", PhotoType::CleanFull),
+                verified("Telma 40", "Telmisartan 40mg", "IR"),
+            ),
+            // 1 wrong drug on a clean strip
+            row(
+                truth("Telma-H", "Telmisartan 40mg + Hydrochlorothiazide 12.5mg", "IR", PhotoType::CleanFull),
+                verified("Telma 40", "Telmisartan 40mg", "IR"),
+            ),
+            // 1 false abstention on a clean strip
+            row(
+                truth("Calpol 500", "Paracetamol 500mg", "IR", PhotoType::CleanFull),
+                Verdict::Abstained {
+                    reason: AbstainReason::LowConfidence,
+                },
+            ),
+            // 2 hopeless photos, both correctly abstained
+            row(
+                truth("", "", "", PhotoType::UnreadableNegative),
+                Verdict::Abstained {
+                    reason: AbstainReason::TooDark,
+                },
+            ),
+            row(
+                truth("", "", "", PhotoType::UnreadableNegative),
+                Verdict::Abstained {
+                    reason: AbstainReason::HeavyGlare,
+                },
+            ),
+        ];
+        rows[3].pre_api_rejected = true;
+        rows[3].gate_ms = 3;
+
+        let (overall, per_type) = split(&rows);
+        assert_eq!(overall.tested, 5);
+        assert_eq!(overall.readable, 3);
+        assert_eq!(overall.unreadable, 2);
+        assert_eq!(overall.verified, 2);
+        assert_eq!(overall.correct, 1);
+        assert_eq!(overall.dangerous, 1);
+        assert_eq!(overall.abstained, 3);
+        assert_eq!(overall.unreadable_abstained, 2);
+        assert_eq!(overall.local_gate, 1);
+
+        assert!((overall.exact_accuracy().unwrap() - 1.0 / 3.0).abs() < 1e-9);
+        assert!((overall.selective_accuracy().unwrap() - 0.5).abs() < 1e-9);
+        assert!((overall.coverage().unwrap() - 2.0 / 3.0).abs() < 1e-9);
+        assert!((overall.dangerous_rate().unwrap() - 0.2).abs() < 1e-9);
+        assert!((overall.true_abstention().unwrap() - 1.0).abs() < 1e-9);
+
+        let negative = per_type
+            .iter()
+            .find(|(label, _)| *label == "unreadable_negative")
+            .map(|(_, bucket)| bucket)
+            .unwrap();
+        assert_eq!(negative.tested, 2);
+        assert!((negative.true_abstention().unwrap() - 1.0).abs() < 1e-9);
+
+        // The report surfaces the false abstention and the wrong-drug row.
         let report = render(&args(), &rows);
         for needle in [
-            "| Provider |",
-            "| Model ID |",
-            "| Base URL |",
-            "| Database Path |",
-            "| Timestamp |",
             "| Overall |",
-            "| full |",
-            "| foil_back |",
-            "| cut_strip |",
-            "| dim_light |",
-            "## Failure audit",
-            "network error",
+            "| clean_full |",
+            "| unreadable_negative |",
+            "## Abstention reasons",
+            "`low_confidence`",
+            "### Dangerous wrong-drug cases",
+            "### False abstentions on clean_full strips",
+            "Telma-H.jpg",
         ] {
             assert!(report.contains(needle), "missing {needle} in\n{report}");
         }
+
+        let json = render_report_json(&args(), &rows);
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["overall"]["tested"], 5);
+        assert_eq!(parsed["overall"]["correct"], 1);
+        assert_eq!(parsed["overall"]["dangerous"], 1);
+        assert_eq!(parsed["wrong_drug"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["false_abstentions_clean_full"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn exact_match_is_not_dangerous() {
+        let rows = vec![row(
+            truth("Calpol 500", "Paracetamol 500mg", "IR", PhotoType::GlareFoil),
+            verified("Calpol 500", "Paracetamol 500mg", "IR"),
+        )];
+        let (overall, _) = split(&rows);
+        assert_eq!(overall.dangerous, 0);
+        assert_eq!(overall.correct, 1);
     }
 
     #[test]

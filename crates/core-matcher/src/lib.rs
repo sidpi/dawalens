@@ -1,4 +1,6 @@
+pub mod guidance;
 pub mod image_prep;
+pub mod image_quality;
 pub mod json_guard;
 pub mod models;
 pub mod normalizer;
@@ -7,8 +9,10 @@ pub mod providers;
 pub mod resolver;
 pub mod submission;
 
+pub use image_quality::{ImageQualityMetrics, QualityDecision, QualityThresholds};
 pub use models::{
-    GenericMatch, Medicine, ResolutionStatus, ScanResult, ScoreDebug, StripExtraction,
+    GenericMatch, Medicine, NotSureInfo, NotSureReason, PhotoDiagnostics, RecommendedAction,
+    ResolutionStatus, ScanDiagnostics, ScanResult, ScoreDebug, StripExtraction,
 };
 pub use providers::{
     LocalizedSummary, ModelTarget, ProviderError, ProviderKind, ProviderRouter, RouterConfig,
@@ -53,7 +57,9 @@ mod tests {
 
     use super::normalizer::{canonical_salt, release_type};
     use super::resolver::{candidate_ids, init_schema, resolve};
-    use super::{ResolutionStatus, StripExtraction};
+    use super::{
+        NotSureReason, RecommendedAction, ResolutionStatus, StripExtraction,
+    };
 
     fn seed_brand(
         conn: &Connection,
@@ -338,22 +344,80 @@ mod tests {
         }
 
         let mut poor = extraction(Some("H"), None);
-        poor.quality_issue = "cut_off".to_string();
+        poor.quality_issue = "blur".to_string();
         assert!(matches!(
             resolve(&conn, &[poor]).unwrap().status,
-            ResolutionStatus::RetakeRequired { .. }
+            ResolutionStatus::NotSure(info) if info.reason == NotSureReason::BlurryOrTooFar
         ));
     }
 
     #[test]
-    fn blurry_low_confidence_scan_asks_for_a_retake() {
+    fn blurry_low_confidence_scan_abstains_with_coaching() {
         let conn = test_db();
         let mut scan = extraction(Some("Telma 40"), None);
-        scan.quality_issue = "cut_off".to_string();
+        scan.quality_issue = "blur".to_string();
         scan.confidence = 0.40;
-        assert!(matches!(
-            resolve(&conn, &[scan]).unwrap().status,
-            ResolutionStatus::RetakeRequired { .. }
-        ));
+        match resolve(&conn, &[scan]).unwrap().status {
+            ResolutionStatus::NotSure(info) => {
+                assert_eq!(info.reason, NotSureReason::BlurryOrTooFar);
+                assert_eq!(info.recommended_action, RecommendedAction::HoldSteadyRetake);
+                assert!(!info.can_append_photo);
+                assert!(!info.coaching_tip_en.is_empty());
+            }
+            other => panic!("expected NotSure, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_torn_strip_ambiguous_abstains_instead_of_guessing() {
+        let conn = test_db();
+        let mut torn = extraction(Some("Telma"), None);
+        torn.is_cut_or_partial = true;
+        torn.confidence = 0.45;
+        match resolve(&conn, &[torn]).unwrap().status {
+            ResolutionStatus::NotSure(info) => match info.reason {
+                NotSureReason::TornStripAmbiguous { possible_variants } => {
+                    assert!(possible_variants.iter().any(|name| name == "Telma 40"));
+                    assert!(possible_variants.iter().any(|name| name == "Telma-H"));
+                }
+                other => panic!("expected TornStripAmbiguous, got {:?}", other),
+            },
+            other => panic!("expected NotSure, got {:?}", other),
+        }
+
+        // The printed salt side resolves it instead of guessing.
+        let mut back = extraction(None, None);
+        back.salt_text = Some(vec![
+            "Telmisartan 40mg".to_string(),
+            "Hydrochlorothiazide 12.5mg".to_string(),
+        ]);
+        back.confidence = 0.9;
+        back.is_cut_or_partial = true;
+        let resolved = resolve(&conn, &[back]).unwrap();
+        assert!(resolved.identified_by_salt_only);
+        match resolved.status {
+            ResolutionStatus::Verified { medicine, .. } => {
+                assert_eq!(medicine.unwrap().brand_name, "Telma-H");
+            }
+            other => panic!("expected Verified, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_conflicting_two_photos_abstain() {
+        let conn = test_db();
+        let mut front = extraction_with_salts(Some("Glycomet 500 SR"), &["Metformin HCl 500mg"]);
+        front.confidence = 0.9;
+        let mut back = extraction_with_salts(Some("Telma 40"), &["Telmisartan 40mg"]);
+        back.confidence = 0.8;
+        match resolve(&conn, &[front, back]).unwrap().status {
+            ResolutionStatus::NotSure(info) => match info.reason {
+                NotSureReason::ConflictingPhotos { summary } => {
+                    assert!(summary.contains("Photo 1") && summary.contains("Photo 2"));
+                }
+                other => panic!("expected ConflictingPhotos, got {:?}", other),
+            },
+            other => panic!("expected NotSure, got {:?}", other),
+        }
     }
 }

@@ -46,9 +46,14 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
 
 /// Opens the in-app camera and returns the photo as base64 JPEG.
 ///
+/// `prefer_torch` starts the viewfinder with the torch already on (used by the
+/// "Too Dark" coaching action); the user can still toggle it off.
 /// `Ok(None)` means the user closed the camera without taking a photo.
 #[tauri::command]
-pub async fn capture_photo(app: tauri::AppHandle) -> Result<Option<String>, String> {
+pub async fn capture_photo(
+    app: tauri::AppHandle,
+    prefer_torch: Option<bool>,
+) -> Result<Option<String>, String> {
     #[cfg(target_os = "android")]
     {
         use base64::Engine as _;
@@ -57,11 +62,12 @@ pub async fn capture_photo(app: tauri::AppHandle) -> Result<Option<String>, Stri
         // `run_mobile_plugin` blocks until the activity returns, so keep it off
         // the async worker threads.
         let handle_app = app.clone();
+        let payload = serde_json::json!({ "preferTorch": prefer_torch.unwrap_or(false) });
         let response = tauri::async_runtime::spawn_blocking(move || {
             let handle = handle_app.state::<CameraHandle<tauri::Wry>>();
             handle
                 .0
-                .run_mobile_plugin::<CaptureResponse>("capture", ())
+                .run_mobile_plugin::<CaptureResponse>("capture", payload)
         })
         .await
         .map_err(|error| error.to_string())?
@@ -83,7 +89,7 @@ pub async fn capture_photo(app: tauri::AppHandle) -> Result<Option<String>, Stri
 
     #[cfg(not(target_os = "android"))]
     {
-        let _ = app;
+        let _ = (app, prefer_torch);
         Err("The in-app camera is only available in the phone app.".to_string())
     }
 }

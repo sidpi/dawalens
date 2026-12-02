@@ -1143,8 +1143,10 @@ dependencies = [
  "clap",
  "core-matcher",
  "csv",
+ "image",
  "rusqlite",
  "serde",
+ "serde_json",
  "tokio",
 ]
 

@@ -4,6 +4,7 @@
 mod bench;
 mod cli;
 mod report;
+mod stress;
 mod truth;
 
 use clap::Parser;
@@ -19,6 +20,21 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let args = Args::parse();
+
+    // Calibration mode: no provider key and no database are needed.
+    if args.synthesize_stress {
+        let out = args
+            .stress_out
+            .clone()
+            .ok_or_else(|| "--synthesize-stress needs --stress-out <dir>".to_string())?;
+        let written = stress::synthesize(&args.images, &out)?;
+        println!(
+            "Wrote {} synthetic stress photos (poor_light, glare_foil, blurry, torn_cut) to {}",
+            written.len(),
+            out.display()
+        );
+        return Ok(());
+    }
 
     // Validate the provider configuration before any network call.
     args.resolved_model()?;
@@ -61,7 +77,7 @@ fn run() -> Result<(), String> {
         eprintln!(
             "[{}/{total}] {} ({})",
             index + 1,
-            row.filename,
+            row.filename(),
             row.photo_type.as_str()
         );
         let outcome = runtime.block_on(harness.run_row(row, &args.images));
@@ -87,6 +103,19 @@ fn run() -> Result<(), String> {
         std::fs::write(path, &markdown)
             .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
         eprintln!("Report written to {}", path.display());
+    }
+
+    if let Some(path) = &args.json_out {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+            }
+        }
+        let json = report::render_report_json(&args, &outcomes);
+        std::fs::write(path, &json)
+            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+        eprintln!("JSON report written to {}", path.display());
     }
 
     Ok(())

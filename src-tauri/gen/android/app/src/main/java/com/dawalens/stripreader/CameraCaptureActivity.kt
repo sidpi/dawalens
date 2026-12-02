@@ -42,6 +42,8 @@ class CameraCaptureActivity : ComponentActivity() {
   companion object {
     const val EXTRA_PATH = "path"
     const val EXTRA_ERROR = "error"
+    /** Start with the torch already on (the "Too Dark" recovery action). */
+    const val EXTRA_PREFER_TORCH = "prefer_torch"
   }
 
   private lateinit var previewView: PreviewView
@@ -51,6 +53,7 @@ class CameraCaptureActivity : ComponentActivity() {
   private var controller: LifecycleCameraController? = null
   private var torchOn = false
   private var busy = false
+  private var preferTorch = false
 
   private val idleBackground = Color.parseColor("#99000000")
   private val accentColor = Color.parseColor("#0A5C34")
@@ -68,6 +71,7 @@ class CameraCaptureActivity : ComponentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
+    preferTorch = intent.getBooleanExtra(EXTRA_PREFER_TORCH, false)
     setContentView(buildLayout())
 
     if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
@@ -249,7 +253,12 @@ class CameraCaptureActivity : ComponentActivity() {
   private fun refreshTorchAvailability(attempt: Int = 0) {
     val info = controller?.cameraInfo
     if (info != null) {
-      torchButton.visibility = if (info.hasFlashUnit()) View.VISIBLE else View.GONE
+      val hasFlash = info.hasFlashUnit()
+      torchButton.visibility = if (hasFlash) View.VISIBLE else View.GONE
+      if (hasFlash && preferTorch) {
+        preferTorch = false
+        controller?.cameraControl?.enableTorch(true)
+      }
       return
     }
     if (attempt < 6) {

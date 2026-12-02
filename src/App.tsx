@@ -42,7 +42,10 @@ import type {
   InstallTriggerResult,
   Medicine,
   MedicineSummary,
+  NotSureInfo,
+  NotSureReason,
   ProviderId,
+  RecommendedAction,
   ScanErrorKind,
   ScanResult,
   StripExtraction,
@@ -81,6 +84,14 @@ type Gate =
   | { kind: "flip"; prompt: string; candidates: Medicine[]; photo: string } // photo is a full data URL
   | { kind: "retake"; tip: string; photo: string }
   | {
+      kind: "not_sure";
+      info: NotSureInfo;
+      /** Full data URLs, oldest first — every photo of this session. */
+      photos: string[];
+      /** Raw base64 of the same photos, for appending another side. */
+      photosBase64: string[];
+    }
+  | {
       kind: "not_in_database";
       brand: string | null;
       salts: string[];
@@ -88,6 +99,26 @@ type Gate =
       photo: string;
     }
   | { kind: "error"; errorKind: ScanErrorKind; message: string };
+
+/** Short badge shown on the thumbnail of the Not Sure screen. */
+function notSureBadge(reason: NotSureReason): string {
+  switch (reason.reason) {
+    case "too_dark":
+      return "Too Dark";
+    case "heavy_glare":
+      return "Shiny Glare";
+    case "blurry_or_too_far":
+      return "Blurry";
+    case "torn_strip_ambiguous":
+      return "Torn Strip — Need Back Side";
+    case "conflicting_photos":
+      return "Photos Do Not Match";
+    case "low_confidence":
+      return "Name Only Partly Read";
+    case "not_in_database":
+      return "Not In Our List";
+  }
+}
 
 /* --------------------------------------------------------------- helpers */
 
@@ -186,10 +217,14 @@ export default function App() {
   } | null>(null);
 
   const galleryInput = useRef<HTMLInputElement>(null);
-  /** First photo kept so a back-side shot can be merged into one analysis. */
-  const firstPhoto = useRef<string | null>(null);
+  /** Photos of the current strip (front, back, extra angle) merged in one scan. */
+  const sessionPhotos = useRef<string[]>([]);
   /** Last photographed side, so a correction can be submitted from the result. */
   const lastPhoto = useRef<string>("");
+  /** "Photo 1 saved — now scan the back" pill on the camera screen. */
+  const [pendingPhoto, setPendingPhoto] = useState<string | null>(null);
+  /** Short coaching line shown on the viewfinder after a Not Sure action. */
+  const [viewfinderHint, setViewfinderHint] = useState<string | null>(null);
   const cancelled = useRef(false);
   /** A synchronous double-tap lock: React state is too slow on a phone. */
   const downloadLock = useRef(false);
@@ -282,6 +317,12 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [toast]);
 
+  useEffect(() => {
+    if (!viewfinderHint) return;
+    const timer = window.setTimeout(() => setViewfinderHint(null), 9000);
+    return () => window.clearTimeout(timer);
+  }, [viewfinderHint]);
+
   const persist = useCallback(async (next: UserSettings) => {
     setSettings(next);
     try {
@@ -299,6 +340,7 @@ export default function App() {
       lastPhoto.current = images[0] ? `data:${mime};base64,${images[0]}` : "";
       setScreen("scanning");
       setProgress("Reading medicine strip…");
+      const photos = images.map((image) => `data:${mime};base64,${image}`);
       try {
         const scanResult = await analyzeStrip(images, settings.target_lang);
         if (cancelled.current) return;
@@ -306,9 +348,20 @@ export default function App() {
         if ("Verified" in scanResult.status) {
           setResult(scanResult);
           setScreen("result");
+          sessionPhotos.current = [];
+          setPendingPhoto(null);
           void haptic("success");
+        } else if ("NotSure" in scanResult.status) {
+          setGate({
+            kind: "not_sure",
+            info: scanResult.status.NotSure,
+            photos,
+            photosBase64: images,
+          });
+          setScreen("gate");
+          void haptic("warning");
         } else if ("FlipStripRequired" in scanResult.status) {
-          firstPhoto.current = images[0] ?? null;
+          sessionPhotos.current = images.slice(0, 3);
           setGate({
             kind: "flip",
             prompt: scanResult.status.FlipStripRequired.prompt,
@@ -350,22 +403,67 @@ export default function App() {
     [settings.target_lang]
   );
 
-  const openShutter = useCallback(async () => {
-    void haptic("light");
-    try {
-      const photo = await capturePhoto();
-      // `null` means the camera was closed without a photo: stay put.
-      if (!photo) return;
-      const backSide = firstPhoto.current;
-      firstPhoto.current = null;
-      await analyze(backSide ? [backSide, photo] : [photo]);
-    } catch (cause) {
-      const message = errorText(cause);
-      void haptic("warning");
-      setGate({ kind: "error", errorKind: classifyScanError(message), message });
-      setScreen("gate");
+  const openShutter = useCallback(
+    async (options?: { preferTorch?: boolean; hint?: string }) => {
+      void haptic("light");
+      if (options?.hint) setViewfinderHint(options.hint);
+      try {
+        const photo = await capturePhoto(options?.preferTorch ?? false);
+        // `null` means the camera was closed without a photo: stay put.
+        if (!photo) return;
+        const previous = sessionPhotos.current.slice(-2);
+        sessionPhotos.current = [];
+        setPendingPhoto(null);
+        await analyze([...previous, photo]);
+      } catch (cause) {
+        const message = errorText(cause);
+        void haptic("warning");
+        setGate({ kind: "error", errorKind: classifyScanError(message), message });
+        setScreen("gate");
+      }
+    },
+    [analyze]
+  );
+
+  /** Keeps the failed photos and opens the camera for the printed salt side. */
+  const addBackPhoto = useCallback(() => {
+    if (!gate || gate.kind !== "not_sure") return;
+    if (gate.photosBase64.length >= 3) {
+      setToast("Three photos are enough — start a new scan.");
+      return;
     }
-  }, [analyze]);
+    sessionPhotos.current = gate.photosBase64.slice(-2);
+    setPendingPhoto(gate.photos[0] ?? null);
+    setScreen("home");
+    void openShutter({
+      hint: "Now photograph the printed salt side of the same strip.",
+    });
+  }, [gate, openShutter]);
+
+  /** One-tap recovery from the Not Sure screen. */
+  const recoverFromNotSure = useCallback(
+    (action: RecommendedAction) => {
+      setGate(null);
+      setScreen("home");
+      if (action === "enable_torch_and_retake") {
+        void openShutter({
+          preferTorch: true,
+          hint: "Torch is on. Hold the strip flat and tap the big button.",
+        });
+        return;
+      }
+      if (action === "disable_flash_and_tilt") {
+        void openShutter({
+          hint: "Torch off. Tilt the strip slightly so the foil stops shining.",
+        });
+        return;
+      }
+      sessionPhotos.current = [];
+      setPendingPhoto(null);
+      void openShutter();
+    },
+    [openShutter]
+  );
 
   const openGallery = useCallback(() => {
     galleryInput.current?.click();
@@ -378,9 +476,10 @@ export default function App() {
       if (!file) return;
       try {
         const base64 = await fileToBase64(file);
-        const backSide = firstPhoto.current;
-        firstPhoto.current = null;
-        await analyze(backSide ? [backSide, base64] : [base64], file.type || "image/jpeg");
+        const previous = sessionPhotos.current.slice(-2);
+        sessionPhotos.current = [];
+        setPendingPhoto(null);
+        await analyze([...previous, base64], file.type || "image/jpeg");
       } catch (cause) {
         void haptic("warning");
         setGate({ kind: "error", errorKind: "unknown", message: errorText(cause) });
@@ -416,8 +515,10 @@ export default function App() {
       {screen === "home" && (
         <HomeScreen
           settings={settings}
+          pendingPhoto={pendingPhoto}
+          viewfinderHint={viewfinderHint}
           onLanguage={changeLanguage}
-          onShutter={openShutter}
+          onShutter={() => void openShutter()}
           onGallery={openGallery}
           onSearch={() => setScreen("search")}
           onSettings={() => setScreen("settings")}
@@ -444,20 +545,33 @@ export default function App() {
       {screen === "gate" && gate && (
         <GateScreen
           gate={gate}
+          targetLang={settings.target_lang}
           onRetake={() => {
-            firstPhoto.current = null;
+            sessionPhotos.current = [];
+            setPendingPhoto(null);
             void openShutter();
           }}
           onFlip={() => {
             void openShutter();
           }}
+          onRecover={recoverFromNotSure}
+          onAddBack={addBackPhoto}
           onOfflineSearch={() => setScreen("search")}
           onOpenSettings={() => setScreen("settings")}
           onRetry={() => void openShutter()}
-          onHome={() => setScreen("home")}
+          onHome={() => {
+            sessionPhotos.current = [];
+            setPendingPhoto(null);
+            setScreen("home");
+          }}
           onSubmit={() =>
             setSubmitFor({
-              photo: "photo" in gate ? gate.photo : lastPhoto.current,
+              photo:
+                gate.kind === "not_sure"
+                  ? (gate.photos[0] ?? lastPhoto.current)
+                  : "photo" in gate
+                    ? gate.photo
+                    : lastPhoto.current,
               extraction: lastDebug?.extracted ?? null,
             })
           }
@@ -504,6 +618,8 @@ export default function App() {
 
 function HomeScreen({
   settings,
+  pendingPhoto,
+  viewfinderHint,
   onLanguage,
   onShutter,
   onGallery,
@@ -511,6 +627,8 @@ function HomeScreen({
   onSettings,
 }: {
   settings: UserSettings;
+  pendingPhoto: string | null;
+  viewfinderHint: string | null;
   onLanguage: (code: string) => void;
   onShutter: () => void;
   onGallery: () => void;
@@ -544,9 +662,18 @@ function HomeScreen({
         </button>
       </header>
 
+      {pendingPhoto && (
+        <div className="session-pill" role="status">
+          <img src={pendingPhoto} alt="Photo 1 saved" />
+          <span>Photo 1 saved — now scan the back</span>
+        </div>
+      )}
+
       <div className="viewfinder">
         <div className="viewfinder-guide">
-          <span>Place strip inside box. Tilt slightly if shiny.</span>
+          <span>
+            {viewfinderHint ?? "Place strip inside box. Tilt slightly if shiny."}
+          </span>
         </div>
       </div>
 
@@ -711,8 +838,11 @@ function ResultScreen({
 
 function GateScreen({
   gate,
+  targetLang,
   onRetake,
   onFlip,
+  onRecover,
+  onAddBack,
   onOfflineSearch,
   onOpenSettings,
   onRetry,
@@ -720,14 +850,31 @@ function GateScreen({
   onSubmit,
 }: {
   gate: Gate;
+  targetLang: string;
   onRetake: () => void;
   onFlip: () => void;
+  onRecover: (action: RecommendedAction) => void;
+  onAddBack: () => void;
   onOfflineSearch: () => void;
   onOpenSettings: () => void;
   onRetry: () => void;
   onHome: () => void;
   onSubmit: () => void;
 }) {
+  if (gate.kind === "not_sure") {
+    return (
+      <NotSureScreen
+        info={gate.info}
+        photos={gate.photos}
+        targetLang={targetLang}
+        onRecover={onRecover}
+        onAddBack={onAddBack}
+        onSubmit={onSubmit}
+        onHome={onHome}
+      />
+    );
+  }
+
   if (gate.kind === "flip") {
     const names = gate.candidates.map((candidate) => candidate.brand_name);
     return (
@@ -872,6 +1019,131 @@ function GateScreen({
               Retry
             </button>
           </>
+        )}
+        <button className="link" onClick={onHome}>
+          Back to camera
+        </button>
+      </div>
+    </>
+  );
+}
+
+/* ----------------------------------------------------- not sure screen */
+
+/** Amber, zero-blame coaching screen. Never a technical red error screen. */
+function NotSureScreen({
+  info,
+  photos,
+  targetLang,
+  onRecover,
+  onAddBack,
+  onSubmit,
+  onHome,
+}: {
+  info: NotSureInfo;
+  photos: string[];
+  targetLang: string;
+  onRecover: (action: RecommendedAction) => void;
+  onAddBack: () => void;
+  onSubmit: () => void;
+  onHome: () => void;
+}) {
+  const [listenNote, setListenNote] = useState<string | null>(null);
+  const headline = info.headline_localized ?? info.headline_en;
+  const tip = info.coaching_tip_localized ?? info.coaching_tip_en;
+  const language = languageOf(targetLang);
+  const badges = photos.map((_, index) => `Photo ${photos.length - index}`);
+
+  const listen = () => {
+    const synth = typeof window !== "undefined" ? window.speechSynthesis : undefined;
+    if (!synth) {
+      setListenNote("This phone cannot read aloud. Please read the tip on screen.");
+      return;
+    }
+    const speech = new SpeechSynthesisUtterance(`${headline}. ${tip}`);
+    speech.lang = language.locale;
+    speech.onerror = () =>
+      setListenNote(`No ${language.label} voice is installed on this phone.`);
+    setListenNote(null);
+    synth.cancel();
+    synth.speak(speech);
+  };
+
+  const actionLabel = (action: RecommendedAction): string => {
+    switch (action) {
+      case "enable_torch_and_retake":
+        return "Turn Torch On & Retake";
+      case "disable_flash_and_tilt":
+        return "Turn Flash Off & Retake";
+      case "hold_steady_retake":
+        return "Retake Photo";
+      case "add_back_photo":
+        return info.can_append_photo ? "Photograph the Back Side" : "Start a New Scan";
+      case "fresh_scan":
+        return "Start a New Scan";
+    }
+  };
+
+  const runPrimary = () => {
+    if (info.recommended_action === "add_back_photo" && info.can_append_photo) {
+      onAddBack();
+      return;
+    }
+    onRecover(info.recommended_action);
+  };
+
+  const offersSubmission =
+    info.reason.reason === "not_in_database" || info.reason.reason === "torn_strip_ambiguous";
+
+  return (
+    <>
+      <div className="banner tone-notsure">
+        <p className="banner-title">NOT SURE YET</p>
+        <p className="banner-sub">Let's take a better photo</p>
+      </div>
+
+      <h1 className="title">{headline}</h1>
+
+      <div className="notsure-photo">
+        {photos[0] && <img className="thumb" src={photos[0]} alt="Photo taken" />}
+        <span className="badge badge-new">{notSureBadge(info.reason)}</span>
+        {photos.length > 1 && (
+          <span className="hint">
+            {badges.length} photos in this scan
+          </span>
+        )}
+      </div>
+
+      <div className="card warn">
+        <p className="value">{tip}</p>
+        {info.reason.reason === "torn_strip_ambiguous" && (
+          <p className="value small">
+            It could be {info.reason.possible_variants.join(" or ")} — we will not guess.
+          </p>
+        )}
+        {info.reason.reason === "conflicting_photos" && (
+          <p className="value small">{info.reason.summary}</p>
+        )}
+      </div>
+
+      <button className="listen" onClick={listen}>
+        Listen
+      </button>
+      {listenNote && <p className="hint">{listenNote}</p>}
+
+      <div className="sticky-action">
+        <button className="primary" onClick={runPrimary}>
+          {actionLabel(info.recommended_action)}
+        </button>
+        {info.can_append_photo && info.recommended_action === "add_back_photo" && (
+          <button className="secondary" onClick={() => onRecover("fresh_scan")}>
+            Start a New Scan
+          </button>
+        )}
+        {offersSubmission && (
+          <button className="secondary" onClick={onSubmit}>
+            Submit this strip
+          </button>
         )}
         <button className="link" onClick={onHome}>
           Back to camera
@@ -1511,6 +1783,30 @@ function SettingsSheet({
               <p className="hint mono">
                 {lastDebug.provider_used} / {lastDebug.model_used} · fallback {lastDebug.fallback_attempts}
               </p>
+              {"NotSure" in lastDebug.status && (
+                <p className="hint mono">
+                  Not Sure: {JSON.stringify(lastDebug.status.NotSure.reason)}
+                </p>
+              )}
+              {lastDebug.diagnostics && (
+                <>
+                  <p className="label">Photo quality</p>
+                  {lastDebug.diagnostics.photos.map((photo) => (
+                    <p key={photo.index} className="hint mono">
+                      Photo {photo.index + 1}: {photo.gate} · luma{" "}
+                      {photo.metrics.mean_luma.toFixed(0)} · dark{" "}
+                      {(photo.metrics.dark_pixel_ratio * 100).toFixed(0)}% · glare{" "}
+                      {(photo.metrics.glare_pixel_ratio * 100).toFixed(0)}% · sharp{" "}
+                      {photo.metrics.sharpness_score.toFixed(0)}
+                      {photo.was_enhanced ? " · enhanced" : ""}
+                    </p>
+                  ))}
+                  <p className="hint mono">
+                    Gate {lastDebug.diagnostics.gate_ms} ms
+                    {lastDebug.diagnostics.pre_api_rejected ? " · answered on device" : ""}
+                  </p>
+                </>
+              )}
               <pre className="debug">
                 {JSON.stringify(lastDebug.extracted, null, 2)}
               </pre>

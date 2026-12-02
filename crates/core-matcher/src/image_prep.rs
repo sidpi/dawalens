@@ -3,7 +3,7 @@
 use base64::Engine;
 use image::codecs::jpeg::JpegEncoder;
 use image::metadata::Orientation;
-use image::{load_from_memory, DynamicImage};
+use image::{load_from_memory, DynamicImage, RgbImage};
 
 pub const MAX_EDGE: u32 = 1600;
 const JPEG_QUALITY: u8 = 85;
@@ -113,8 +113,9 @@ fn exif_orientation(bytes: &[u8]) -> Option<u8> {
     None
 }
 
-/// Decode JPEG/PNG, rotate EXIF upright, scale the longest edge to `max_edge`.
-pub fn prepare(input: &[u8], max_edge: u32) -> crate::Result<PreparedImage> {
+/// Decode JPEG/PNG and rotate it upright using the EXIF orientation tag.
+/// Shared with the quality gate so it inspects exactly what is uploaded.
+pub fn decode_upright(input: &[u8]) -> crate::Result<DynamicImage> {
     let raw = decode_input(input)?;
     let mut decoded: DynamicImage = load_from_memory(&raw)?;
     if let Some(exif) = exif_orientation(&raw) {
@@ -122,17 +123,21 @@ pub fn prepare(input: &[u8], max_edge: u32) -> crate::Result<PreparedImage> {
             decoded.apply_orientation(orientation);
         }
     }
-    let resized = if decoded.width().max(decoded.height()) > max_edge {
-        decoded.thumbnail(max_edge, max_edge)
+    Ok(decoded)
+}
+
+/// Scale an RGB frame to `max_edge` and encode it as the JPEG sent to providers.
+pub fn encode_image(rgb: RgbImage, max_edge: u32) -> crate::Result<PreparedImage> {
+    let resized = if rgb.width().max(rgb.height()) > max_edge {
+        DynamicImage::ImageRgb8(rgb).thumbnail(max_edge, max_edge).to_rgb8()
     } else {
-        decoded
+        rgb
     };
-    let rgb = resized.to_rgb8();
-    let (width, height) = rgb.dimensions();
+    let (width, height) = resized.dimensions();
 
     let mut jpeg_bytes = Vec::new();
     JpegEncoder::new_with_quality(&mut jpeg_bytes, JPEG_QUALITY).encode(
-        rgb.as_raw(),
+        resized.as_raw(),
         width,
         height,
         image::ExtendedColorType::Rgb8,
@@ -145,6 +150,12 @@ pub fn prepare(input: &[u8], max_edge: u32) -> crate::Result<PreparedImage> {
         width,
         height,
     })
+}
+
+/// Decode JPEG/PNG, rotate EXIF upright, scale the longest edge to `max_edge`.
+pub fn prepare(input: &[u8], max_edge: u32) -> crate::Result<PreparedImage> {
+    let decoded = decode_upright(input)?;
+    encode_image(decoded.to_rgb8(), max_edge)
 }
 
 #[cfg(test)]
