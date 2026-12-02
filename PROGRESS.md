@@ -144,6 +144,60 @@ Use the APK flow above for on-device runs. `adb reverse tcp:1420 tcp:1420` is th
   present and the raw 119 MB DB otherwise.
 - `data/raw/` is gitignored (hundreds of MB of downloads).
 
+## Phase 7: resolver hardening, vision fixes and the release DB downloader (`ad63285`)
+- Resolver tuned against real 253k rows: two-stage retrieval (exact brand → prefix range → exact
+  salt+release → capped per-token trigram probes), brand-core comparison that strips form/release
+  words, prefix-weighted containment, a soft release score when the marker is not printed, and a
+  LASA gate comparing the best *different-salt* candidate with a relative gap.
+- Target indexes added: `idx_brands_name_norm`, `idx_brands_salt_release`, `idx_generics_salt_release`.
+- Vision hardening in `providers/` (prompt + JSON guard + retry behaviour) and per-phrase tokenised
+  FTS queries in `search_medicine_manual`.
+- **The seed is gone.** `src-tauri/src/db_updater.rs` downloads the database from the `dawalens-db`
+  GitHub Release: `manifest.json` (`schema_version`, `version`, `download_url`, `sha256_zst`,
+  `sha256_db`, `brand_count`, `alias_count`, `generic_count`, `compressed_bytes`, `built_at`),
+  streamed download with `db-download-progress` events, both SHA-256 digests verified, `ruzstd`
+  decompression, `SELECT COUNT(*) FROM brands` sanity check, atomic rename, live `Connection` swap.
+- First launch (`ensure_db_installed`) uses the same downloader, so `src-tauri/resources/` is now
+  empty and `build.rs` is a plain `tauri_build::build()`.
+- The manifest URL is stored in `tauri-plugin-store` (`db_manifest_url`) with a placeholder
+  auto-migration to `https://github.com/sidpi/dawalens-db/releases/download/db-latest/manifest.json`;
+  `DAWALENS_DB_MANIFEST_URL` overrides the default at compile time.
+
+## Phase 8: in-app updates — database and APK (`84deb2a`)
+- **Settings → Updates** adds two independent cards; the camera and result screens are unchanged.
+- Database card: `check_db_update` (manifest version vs the phone's `db_version.txt`, plus a
+  seed-only check) and `download_full_database`, with the progress bar reading
+  Downloading → Verifying → Installing → Updated.
+- App card: `check_app_update` reads
+  `https://api.github.com/repos/{owner}/{repo}/releases/latest` with a DawaLens user agent, strips a
+  leading `v`, compares with `semver`, and picks the APK asset matching the device ABI
+  (`aarch64`/`arm64`, `armeabi`/`armv7`, else `universal`) plus an optional `SHA256SUMS.txt`.
+  GitHub 403/429 is reported as a rate-limit message instead of a raw HTTP error.
+- `download_and_install_app_update` guards concurrency with an `AtomicBool`, refuses non-`https`
+  URLs, streams to `cache/updates/dawalens-update.apk.part`, hashes per chunk, throttles
+  `app-update-progress` to ~150 ms, matches the checksum against the **release asset name** (the
+  name in `SHA256SUMS.txt`, not the local filename), renames, and opens the installer.
+- `crates/tauri-plugin-apk-installer`: Android bridge built on the same pattern as `strip-camera`
+  (`register_android_plugin` + `run_mobile_plugin` on `spawn_blocking`), no Gradle module, no-op
+  stubs on desktop. Kotlin `ApkInstallerPlugin.kt` uses `parseArgs(InstallApkArgs)`, checks
+  `canRequestPackageInstalls()`, opens `ACTION_MANAGE_UNKNOWN_APP_SOURCES` when the grant is missing,
+  and otherwise fires `ACTION_VIEW` on a `FileProvider` content URI (`${applicationId}.fileprovider`,
+  `res/xml/file_paths.xml` → `cache-path updates/`). Manifest gains `REQUEST_INSTALL_PACKAGES`.
+- `install_downloaded_update` re-opens the installer for the APK already in the cache, so granting
+  "install unknown apps" does not trigger a second download.
+- `get_app_version`, `get_app_repo` / `set_app_repo` back the card's installed-version line and the
+  **Advanced: update sources** fields (manifest URL + `owner/repo`, Reset to Defaults).
+- Frontend: `DbUpdateStatus`, `AppUpdateStatus`, `InstallTriggerResult`, `AppUpdateProgress` typed in
+  `src/types/ipc.ts`; `checkDbUpdate`, `downloadFullDatabase`, `checkAppUpdate`,
+  `downloadAndInstallAppUpdate`, `installDownloadedUpdate`, `onAppUpdateProgress`, `getAppVersion`,
+  `getAppRepo`, `setAppRepo` in `src/lib/tauriApi.ts`; badges, progress bars and release-notes
+  styling in `src/styles.css`.
+- `README.md` gained §1.1 (repository & build structure), the `REQUEST_INSTALL_PACKAGES` /
+  FileProvider notes and §4.3.1 (in-app updates).
+- Build notes: the release APK no longer carries a seed (21.7 MB, `zipalign -c -P 16` OK); the local
+  `~/.android/debug.keystore` had to be regenerated because `validateSigningUniversalRelease` failed
+  without it. Kotlin `Invoke` has no `getString` in Tauri v2 — `parseArgs` is the API.
+
 ## Known open items
 - Camera → scan → result has not been exercised end-to-end on the phone yet (needs a real strip; the free OpenCode fallback is the zero-key path). The new `save_settings` shape means the installed APK must be rebuilt before provider switching works on device.
 - In-app camera verified on the phone (`RZCY91DT9QF`, 1080×2340): the activity launches from `capture_photo`, CameraX opens a live capture session (`CameraCaptureSession.onReady OPENED`), the torch pill is shown (flash unit detected) and the uiautomator bounds confirm nothing is clipped — `Close` 131–267, `Torch off` 131–267 (right edge 1038 of 1080), hint 1961–2066, `Take photo` 2066–2270 (204 px = 78 dp) with the gesture bar below it. Still to confirm by hand: torch beam, capture → scan → flip flow with a real strip.
@@ -153,4 +207,11 @@ Use the APK flow above for on-device runs. `adb reverse tcp:1420 tcp:1420` is th
 - `gen/android` is generated and gitignored: the `localRelease` signing config there is lost if `tauri android init` is re-run.
 - All Android Gradle build-tools present; JDK 25 works, switch to 17 only if Gradle complains.
 - `npm install-scripts` blocks `esbuild` postinstall; builds still work.
-- Everything from Phase 3 and Phase 4 is still uncommitted (last commit: `d0023fe`).
+- In-app updates are unverified against real releases: `dawalens-db` needs a `db-latest`
+  `manifest.json` + `medicines.db.zst`, and the app repo needs a release with an `.apk` asset (and
+  optionally `SHA256SUMS.txt`). Both check/download paths are compile-, unit- and APK-verified only.
+- The app's database now lives only at `app_data_dir/medicines.db` and is downloaded — a fresh
+  install has no DB until `ensure_db_installed` finishes, so the first scan needs a network.
+- Repo state: everything through Phase 8 is committed and pushed (`84deb2a` on `main`); the
+  working tree is clean apart from this document and `README.md`.
+- Standing rule: keep `README.md` (§1.1 structure) and this file current with every phase.
