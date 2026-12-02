@@ -319,7 +319,66 @@ Use the APK flow above for on-device runs. `adb reverse tcp:1420 tcp:1420` is th
 - Not yet exercised: the notes step inside Actions itself (no tag pushed since the change); the
   next `v*` tag is the first real run.
 
+## Phase 12: photo robustness, Not Sure gate and accuracy report (`275ea84`)
+
+Roadmap heading was "Phase 6"; the repo's numbering had already reached 11.
+
+- **On-device quality gate** (`crates/core-matcher/src/image_quality.rs`). Centre ROI (inner
+  70% width x 50% height, matching the guide box) gives `mean_luma`, `dark_pixel_ratio` (luma
+  < 35), `glare_pixel_ratio` (luma > 245), Laplacian-variance `sharpness_score` on a 480px
+  copy, plus the largest contiguous blown-out blob. `QualityThresholds` holds every limit
+  (`32` / `0.65` / `0.22` / `45`, specular blob `0.10`). Hard rejects (`TooDark`,
+  `HeavyGlare`, `BlurryOrTooFar`) never reach a provider; dim (32–85 luma) or flat (2nd–98th
+  percentile spread < 60) photos get gamma 0.65 → percentile stretch → 3x3 unsharp mask, then
+  the existing EXIF-upright 1600px JPEG encoder. `image_prep` was split into `decode_upright`
+  + `encode_image` so the gate inspects exactly what is uploaded.
+- **Zero-guess resolution.** `NotSureReason` (tagged `reason`: `too_dark`, `heavy_glare`,
+  `blurry_or_too_far`, `torn_strip_ambiguous`, `conflicting_photos`, `low_confidence`,
+  `not_in_database`) and `ResolutionStatus::NotSure(NotSureInfo)` with `headline_en`,
+  `coaching_tip_en`, localized copy, `recommended_action` and `can_append_photo`. Offline copy
+  for English + Hindi/Tamil/Telugu/Marathi/Bengali/Kannada lives in `guidance.rs`, so a local
+  rejection answers without a translation call. `NotInDatabase` now returns
+  `NotSure(NotInDatabase)`, keeping the extracted brand/salts for the submission form.
+- **Multi-photo fusion.** The pipeline reads each photo separately (up to 3) and the resolver
+  merges at max readable confidence, dedupes brand/salt/strength text, and joins multi-salt
+  compositions with ` + ` — the old space join created `nimesulide100mgparacetamol325mg` and
+  zeroed the salt score. Photos whose ingredient sets are disjoint return
+  `ConflictingPhotos`. Cut strips with no printed salt and several compositions within 0.18
+  score return `TornStripAmbiguous`; a readable salt side resolves
+  `identified_by_salt_only: true`. Floors: 0.68 with salt evidence, 0.65 for brand-only/torn
+  reads (0.68 broke alias recovery such as `lma-H` → `Telma-H` at exactly 0.65).
+- **Scan diagnostics.** `ScanDiagnostics { photos: [{index, metrics, was_enhanced, gate}],
+  was_enhanced, pre_api_rejected, gate_ms }` is attached to every `ScanResult` and shown in
+  Settings → Last Scan Debug with the Not Sure reason (JSON).
+- **UI** (`src/App.tsx`, `src/styles.css`, `src/types/ipc.ts`). Amber `Not Sure — Let's take a
+  better photo` screen (white on `#92400e`), thumbnail with a problem badge ("Too Dark",
+  "Shiny Glare", "Blurry", "Torn Strip — Need Back Side"…), Read Aloud of the coaching tip,
+  and one-tap actions: torch-on retake, torch-off + tilt hint, add back photo ("Photo 1 saved —
+  now scan the back" pill), steady retake, fresh scan. The session keeps up to 3 photos in a
+  ref; `capture_photo(prefer_torch)` forwards `prefer_torch` to `CameraCaptureActivity`, which
+  starts with the torch on when the device has a flash unit.
+- **Eval runner.** Five buckets (`clean_full`, `torn_cut`, `poor_light`, `glare_foil`,
+  `unreadable_negative`; the old names still parse), `front.jpg;back.jpg` multi-photo rows,
+  exact/selective accuracy, coverage, safe Not Sure, true abstention on negatives, wrong-drug
+  rate, local gate catches, avg/P95 latency, per-reason breakdown, wrong-drug and false
+  clean-strip-abstention audits with metrics, per-photo table, and `--json-out` (schema 2).
+  `--synthesize-stress --stress-out` writes deterministic `__poor_light`, `__glare_foil`,
+  `__blurry`, `__torn_cut` variants and exits without a provider call.
+- **Tests.** `cargo test --workspace` green: core-matcher 46 (+7 mobile_db), dawalens 19,
+  db-builder 13, eval-runner 9. New coverage: dark/glare/flat/crisp gate routing, dim
+  enhancement lift, torn `Telma` → `TornStripAmbiguous` then salt side → `Telma-H`,
+  Metformin vs Telmisartan → `ConflictingPhotos`, selective accuracy + 100% negative
+  abstention math, JSON shape, stress generator determinism. `cargo check --workspace`,
+  `npx tsc --noEmit`, `npm run build`, empty `cargo tree -p dawalens | grep -i openssl`.
+- **Not verified by hand:** the Kotlin `prefer_torch` extra and the new screen were never run
+  on the phone (no APK was rebuilt in this phase); thresholds are calibrated only against
+  synthetic images, not real captures.
+
 ## Known open items
+- Quality thresholds (`32` luma, `0.22` glare, `45` sharpness, `0.10` blob) come from the spec
+  and synthetic tests; real phone captures may need recalibration via a `--json-out` run.
+- The two Kotlin edits (`CameraCaptureActivity.kt`, `StripCameraPlugin.kt`) compile only in an
+  Android build; no APK was built in Phase 12, so the torch-on retake path is unverified.
 - Each release now needs `release-notes/v<version>.md`; without it the body is a plain commit
   list, so a missing file is a release-quality bug rather than a failure. Notes can be corrected
   after the run with `gh release edit <tag> --notes-file release-notes/<tag>.md`.
@@ -338,9 +397,9 @@ Use the APK flow above for on-device runs. `adb reverse tcp:1420 tcp:1420` is th
   unit-tested and not yet observed on a device.
 - The app's database now lives only at `app_data_dir/medicines.db` and is downloaded — a fresh
   install has no DB until `ensure_db_installed` finishes, so the first scan needs a network.
-- Repo state: Phase 10 code is `3ce0844`, the CI fix `9eb9d6f`, tag `v0.1.2` (moved once after the
-  first run failed on `setup-android`); release notes are `aa7bd52`. `v0.1.1` was hand-built;
-  `v0.1.2` came from the workflow (its release body was replaced by hand afterwards).
+- Repo state: Phase 12 code is `275ea84`; Phase 10 code was `3ce0844`, the CI fix `9eb9d6f`,
+  tag `v0.1.2`, release notes `aa7bd52`. `v0.1.1` was hand-built; `v0.1.2` came from the
+  workflow (its release body was replaced by hand afterwards).
 - Release APKs and future update assets are still signed with the CI-generated **debug** keystore
   (`~/.android/debug.keystore`, storepass `android`): installable for testing, not for
   distribution. A real keystore needs repo secrets and a second signing config branch.
