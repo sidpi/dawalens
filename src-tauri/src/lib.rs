@@ -3,9 +3,11 @@ mod camera;
 mod commands;
 mod db_bootstrap;
 mod db_updater;
+mod download_guard;
 mod submissions;
 
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
 use tauri::Manager;
@@ -17,6 +19,12 @@ pub struct AppState {
     #[allow(dead_code)]
     pub http: reqwest::Client,
     pub db_path: std::path::PathBuf,
+    /// Single-flight slot: only one database download may run at a time.
+    pub db_download_in_progress: Arc<AtomicBool>,
+    /// Session counter; each download writes its own temp file.
+    pub active_download_id: AtomicU64,
+    /// Latest progress snapshot, so a remounted sheet resumes the same run.
+    pub db_download_progress: Mutex<Option<db_updater::DownloadProgress>>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -29,6 +37,7 @@ pub fn run() {
         .plugin(tauri_plugin_apk_installer::init())
         .setup(|app| {
             app_updater::clean_old_apks(app.handle()).map_err(std::io::Error::other)?;
+            db_updater::clean_stale_parts(app.handle()).map_err(std::io::Error::other)?;
             let db_path = db_bootstrap::bootstrap(app.handle()).map_err(std::io::Error::other)?;
             // No DB is bundled: first launch downloads it from dawalens-db.
             let db = if db_path.exists() {
@@ -43,6 +52,9 @@ pub fn run() {
                 db: Mutex::new(db),
                 http,
                 db_path,
+                db_download_in_progress: Arc::new(AtomicBool::new(false)),
+                active_download_id: AtomicU64::new(0),
+                db_download_progress: Mutex::new(None),
             });
             Ok(())
         })
@@ -59,6 +71,7 @@ pub fn run() {
             commands::ensure_db_installed,
             commands::check_db_update,
             commands::download_full_database,
+            db_updater::get_db_download_state,
             commands::check_app_update,
             commands::download_and_install_app_update,
             commands::install_downloaded_update,
@@ -91,6 +104,9 @@ mod tests {
             db: Mutex::new(Some(conn)),
             http: reqwest::Client::new(),
             db_path: path,
+            db_download_in_progress: Arc::new(AtomicBool::new(false)),
+            active_download_id: AtomicU64::new(0),
+            db_download_progress: Mutex::new(None),
         };
         assert!(state.db.lock().is_ok());
     }

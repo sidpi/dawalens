@@ -19,6 +19,7 @@ import {
   installDownloadedUpdate,
   onAppUpdateProgress,
   setAppRepo,
+  getDbDownloadState,
   getDbManifestUrl,
   getDbStats,
   getSubmissionSettings,
@@ -102,6 +103,9 @@ function megabytes(bytes: number | null): string {
 const STAGE_TEXT: Record<string, string> = {
   downloading: "Downloading…",
   verifying: "Verifying…",
+  extracting: "Unpacking…",
+  swapping: "Installing…",
+  ready: "Updated!",
   installing: "Installing…",
   done: "Updated!",
 };
@@ -170,6 +174,11 @@ export default function App() {
   const [gate, setGate] = useState<Gate | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [progress, setProgress] = useState("");
+  /* Database download lives here, not in the Settings sheet: one listener and
+     one lock for the whole app, so the sheet cannot start a second run. */
+  const [dbDownloading, setDbDownloading] = useState(false);
+  const [dbProgress, setDbProgress] = useState<DownloadProgress | null>(null);
+  const [dbDownloadError, setDbDownloadError] = useState<string | null>(null);
   /** Photo + extraction handed to the submission sheet, or null when closed. */
   const [submitFor, setSubmitFor] = useState<{
     photo: string;
@@ -182,18 +191,90 @@ export default function App() {
   /** Last photographed side, so a correction can be submitted from the result. */
   const lastPhoto = useRef<string>("");
   const cancelled = useRef(false);
+  /** A synchronous double-tap lock: React state is too slow on a phone. */
+  const downloadLock = useRef(false);
+  /** Last accepted progress event, for seq/percent dedupe. */
+  const lastDbEvent = useRef<{ id: number; seq: number; percent: number } | null>(null);
+
+  const refreshStats = useCallback(async () => {
+    setStats(await getDbStats());
+  }, []);
 
   useEffect(() => {
     void loadSettings().then(setSettings);
+    // A download may already be running (sheet remount, app resume): adopt it.
+    void getDbDownloadState()
+      .then((state) => {
+        setDbDownloading(state.in_progress);
+        if (state.progress) setDbProgress(state.progress);
+      })
+      .catch(() => undefined);
+    // First launch only. The Rust single-flight lock plus a per-session temp
+    // file stop StrictMode's double mount from downloading the DB twice.
     void (async () => {
       try {
         await ensureDbInstalled();
-      } catch {
-        /* settings can retry the download manually */
+      } catch (cause) {
+        const message = errorText(cause);
+        if (!message.includes("DOWNLOAD_ALREADY_IN_PROGRESS")) {
+          setDbDownloadError(message);
+        }
       }
-      setStats(await getDbStats());
+      await refreshStats();
     })();
-  }, []);
+  }, [refreshStats]);
+
+  // Registered exactly once at the root; the Settings sheet never listens.
+  useEffect(() => {
+    let disposed = false;
+    let stop: (() => void) | undefined;
+    void onDbProgress((next) => {
+      if (disposed) return;
+      const previous = lastDbEvent.current;
+      const sameRun = previous?.id === next.download_id;
+      if (sameRun && next.seq <= previous.seq) return; // out-of-order event
+      const percent = sameRun ? Math.max(previous.percent, next.percent) : next.percent;
+      lastDbEvent.current = { id: next.download_id, seq: next.seq, percent };
+      const finished = next.stage === "ready" || next.stage === "done";
+      setDbProgress({ ...next, percent });
+      setDbDownloading(!finished);
+      if (finished) void refreshStats();
+    }).then((unlisten) => {
+      if (disposed) unlisten();
+      else stop = unlisten;
+    });
+    return () => {
+      disposed = true;
+      stop?.();
+    };
+  }, [refreshStats]);
+
+  const startDbDownload = useCallback(async () => {
+    if (downloadLock.current) return;
+    downloadLock.current = true;
+    setDbDownloadError(null);
+    setDbDownloading(true);
+    try {
+      const next = await downloadFullDatabase();
+      setStats(next);
+      lastDbEvent.current = null;
+      setDbDownloading(false);
+      setToast("Database updated");
+      await refreshStats();
+    } catch (cause) {
+      const message = errorText(cause);
+      if (message.includes("DOWNLOAD_ALREADY_IN_PROGRESS")) {
+        // Another run already owns the channel: keep showing its progress.
+        setDbDownloading(true);
+      } else {
+        setDbDownloading(false);
+        setDbDownloadError(message);
+        await refreshStats();
+      }
+    } finally {
+      downloadLock.current = false;
+    }
+  }, [refreshStats]);
 
   useEffect(() => {
     if (!toast) return;
@@ -390,6 +471,10 @@ export default function App() {
           settings={settings}
           stats={stats}
           lastDebug={lastDebug}
+          dbDownloading={dbDownloading}
+          dbProgress={dbProgress}
+          dbDownloadError={dbDownloadError}
+          onDownloadDatabase={() => void startDbDownload()}
           onClose={() => setScreen("home")}
           onSaved={(next) => {
             setSettings(next);
@@ -397,7 +482,6 @@ export default function App() {
             setScreen("home");
             setToast("Settings saved");
           }}
-          onDbUpdated={setStats}
           onOfflineSearch={() => setScreen("search")}
         />
       )}
@@ -872,17 +956,23 @@ function SettingsSheet({
   settings,
   stats,
   lastDebug,
+  dbDownloading,
+  dbProgress,
+  dbDownloadError,
+  onDownloadDatabase,
   onClose,
   onSaved,
-  onDbUpdated,
   onOfflineSearch,
 }: {
   settings: UserSettings;
   stats: DbStats | null;
   lastDebug: ScanResult | null;
+  dbDownloading: boolean;
+  dbProgress: DownloadProgress | null;
+  dbDownloadError: string | null;
+  onDownloadDatabase: () => void;
   onClose: () => void;
   onSaved: (next: UserSettings) => void;
-  onDbUpdated: (next: DbStats) => void;
   onOfflineSearch: () => void;
 }) {
   const [active, setActive] = useState<ProviderId>(
@@ -901,9 +991,7 @@ function SettingsSheet({
   const [manifestUrl, setManifestUrl] = useState("");
   const [manifestEdit, setManifestEdit] = useState("");
   const [dbStatus, setDbStatus] = useState<DbUpdateStatus | null>(null);
-  const [progress, setProgress] = useState<DownloadProgress | null>(null);
   const [dbBusy, setDbBusy] = useState(false);
-  const [dbJustUpdated, setDbJustUpdated] = useState(false);
   const [appVersion, setAppVersion] = useState("");
   const [repo, setRepo] = useState("");
   const [repoEdit, setRepoEdit] = useState("");
@@ -916,6 +1004,11 @@ function SettingsSheet({
   const [patReveal, setPatReveal] = useState(false);
   const [savedCount, setSavedCount] = useState(0);
   const [submissionNote, setSubmissionNote] = useState<string | null>(null);
+
+  // A running download invalidates the last "update ready" answer.
+  useEffect(() => {
+    if (dbDownloading) setDbStatus(null);
+  }, [dbDownloading]);
 
   useEffect(() => {
     void getDbManifestUrl().then((url) => {
@@ -938,11 +1031,7 @@ function SettingsSheet({
 
   useEffect(() => {
     let active = true;
-    void onDbProgress((next) => {
-      setProgress(next.stage === "done" ? null : next);
-    }).then((stop) => {
-      if (!active) stop();
-    });
+    // The database progress listener lives in App (single ownership).
     void onAppUpdateProgress((next) => {
       setAppProgress(next.stage === "done" ? null : next);
     }).then((stop) => {
@@ -956,26 +1045,8 @@ function SettingsSheet({
   const checkDatabase = async () => {
     setDbBusy(true);
     setError(null);
-    setDbJustUpdated(false);
     try {
       setDbStatus(await checkDbUpdate());
-    } catch (cause) {
-      setError(errorText(cause));
-    } finally {
-      setDbBusy(false);
-    }
-  };
-
-  const updateDatabase = async () => {
-    setDbBusy(true);
-    setError(null);
-    setProgress(null);
-    try {
-      const next = await downloadFullDatabase();
-      setDbStatus(null);
-      setProgress(null);
-      setDbJustUpdated(true);
-      onDbUpdated(next);
     } catch (cause) {
       setError(errorText(cause));
     } finally {
@@ -1205,24 +1276,30 @@ function SettingsSheet({
             <p className="label">Medicine database</p>
             <span
               className={`badge ${
-                dbStatus?.update_available
+                dbDownloading
                   ? "badge-new"
-                  : dbStatus || dbJustUpdated
-                    ? "badge-ok"
-                    : ""
+                  : dbStatus?.update_available
+                    ? "badge-new"
+                    : dbStatus
+                      ? "badge-ok"
+                      : ""
               }`}
             >
-              {dbStatus?.update_available
-                ? "Update ready"
-                : dbStatus || dbJustUpdated
-                  ? "Up to date"
-                  : "Offline"}
+              {dbDownloading
+                ? "Updating"
+                : dbStatus?.update_available
+                  ? "Update ready"
+                  : dbStatus
+                    ? "Up to date"
+                    : "Offline"}
             </span>
           </div>
           <p className="value small">
             {stats
               ? `${stats.brands.toLocaleString("en-IN")} brands · ${stats.generics} generics`
-              : "Loading…"}
+              : dbDownloading
+                ? "Downloading database…"
+                : "No database installed yet"}
           </p>
           <p className="hint">
             Version {stats?.version ?? "—"}
@@ -1238,27 +1315,41 @@ function SettingsSheet({
               </p>
             </>
           )}
-          {(dbStatus || dbJustUpdated) && !dbStatus?.update_available && (
+          {dbStatus && !dbStatus.update_available && (
             <p className="hint ok-text">Database is up to date.</p>
           )}
 
-          {progress && dbBusy && (
+          {dbProgress && dbDownloading && (
             <>
               <div className="progress-track">
-                <div className="progress-fill" style={{ width: `${progress.percent}%` }} />
+                <div className="progress-fill" style={{ width: `${dbProgress.percent}%` }} />
               </div>
               <p className="hint">
-                {STAGE_TEXT[progress.stage] ?? progress.stage} {progress.percent}%
+                {STAGE_TEXT[dbProgress.stage] ?? dbProgress.stage} {dbProgress.percent}%
               </p>
             </>
           )}
 
-          {dbStatus?.update_available ? (
-            <button className="primary" onClick={updateDatabase} disabled={dbBusy}>
-              {dbBusy ? "Updating…" : "Update Database Now"}
+          {dbDownloadError && <p className="error">{dbDownloadError}</p>}
+
+          {dbStatus?.update_available || !stats ? (
+            <button
+              className="primary"
+              onClick={onDownloadDatabase}
+              disabled={dbDownloading}
+            >
+              {dbDownloading
+                ? "Updating…"
+                : stats
+                  ? "Update Database Now"
+                  : "Download Database"}
             </button>
           ) : (
-            <button className="secondary" onClick={checkDatabase} disabled={dbBusy}>
+            <button
+              className="secondary"
+              onClick={checkDatabase}
+              disabled={dbBusy || dbDownloading}
+            >
               {dbBusy ? "Checking…" : "Check & Update Database"}
             </button>
           )}

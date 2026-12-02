@@ -251,6 +251,42 @@ Use the APK flow above for on-device runs. `adb reverse tcp:1420 tcp:1420` is th
   installed 0.1.0 build.
 - Docs: README §1.1 rows and a new §4.3.2.
 
+## Phase 10: release workflow + single-flight DB download (0.1.2)
+- **Root cause of the jumping progress confirmed**: `src/main.tsx` renders `<App />` inside
+  `React.StrictMode`, so the mount effect ran `ensure_db_installed` twice; both calls entered
+  `db_updater::download_and_install`, each wrote the same `medicines.db.zst.tmp`, and each emitted
+  its own `db-download-progress` stream — three climbing percentages, one channel. Nothing
+  serialised the runs, and the Settings sheet kept its own listener on top.
+- `download_guard.rs` (new): `DownloadGuard::try_acquire(&AtomicBool)` with `Drop`, returning
+  `DOWNLOAD_ALREADY_IN_PROGRESS` to the loser. `download_and_install` — which backs both
+  `ensure_db_installed` (first launch) and `download_full_database` — takes it before any network
+  call, so StrictMode, a double tap or an overlapping first-launch download cannot multiply.
+  `app_updater::download_and_install_app_update` uses the same guard instead of a hand-reset
+  `compare_exchange`.
+- `AppState` gained `db_download_in_progress: Arc<AtomicBool>`, `active_download_id: AtomicU64` and
+  `db_download_progress: Mutex<Option<DownloadProgress>>`; `get_db_download_state` returns the
+  snapshot so a remounted Settings sheet resumes the run it can see.
+- Each run writes `medicines-<download_id>.db.zst.part` and `.db.part`; `clean_stale_parts` deletes
+  leftover `medicines-*.part` plus the legacy `.tmp` files at startup.
+- `ProgressTracker` maps every stage onto one continuous scale (downloading 0–75, verifying 78,
+  extracting 80–96, swapping 98, ready 100), throttles to 180 ms, always emits on stage change and
+  completion, keeps `percent` non-decreasing and `seq` strictly increasing. `DownloadProgress`
+  carries `download_id` + `seq`.
+- Frontend: download state and the single `db-download-progress` listener live in `App`; the sheet
+  only renders them. `startDbDownload` holds a synchronous `useRef` lock, treats
+  `DOWNLOAD_ALREADY_IN_PROGRESS` as "already running" rather than an error, and the card shows
+  "No database installed yet" or the real brand count instead of a permanent "Loading…" while a
+  download runs. Out-of-order events (same `download_id`, `seq <= last`) are dropped and percent is
+  clamped per run.
+- **CI release**: `.github/workflows/release.yml` builds the aarch64 APK on a `v*` tag (fresh
+  `tauri android init`, then the tracked `gen/android` customisations restored over it), fails on a
+  tag/config version mismatch, verifies with `zipalign -c -P 16` + `aapt2 dump badging`, and
+  attaches `dawalens-arm64-v8a.apk` + `SHA256SUMS.txt` to the release. App version bumped to 0.1.2.
+- Tests: `download_guard::three_concurrent_callers_acquire_exactly_once` (one winner, two
+  rejected, slot free after drop), `progress_seq_increases_and_percent_never_drops` over all five
+  stages, `stage_transitions_emit_even_within_the_throttle_window`,
+  `downloading_cannot_reach_the_verifying_band`.
+
 ## Known open items
 - Camera → scan → result has not been exercised end-to-end on the phone yet (needs a real strip; the free OpenCode fallback is the zero-key path). The new `save_settings` shape means the installed APK must be rebuilt before provider switching works on device.
 - In-app camera verified on the phone (`RZCY91DT9QF`, 1080×2340): the activity launches from `capture_photo`, CameraX opens a live capture session (`CameraCaptureSession.onReady OPENED`), the torch pill is shown (flash unit detected) and the uiautomator bounds confirm nothing is clipped — `Close` 131–267, `Torch off` 131–267 (right edge 1038 of 1080), hint 1961–2066, `Take photo` 2066–2270 (204 px = 78 dp) with the gesture bar below it. Still to confirm by hand: torch beam, capture → scan → flip flow with a real strip.
@@ -266,9 +302,11 @@ Use the APK flow above for on-device runs. `adb reverse tcp:1420 tcp:1420` is th
   `medicines.db.zst` in `dawalens-db`.
 - The app's database now lives only at `app_data_dir/medicines.db` and is downloaded — a fresh
   install has no DB until `ensure_db_installed` finishes, so the first scan needs a network.
-- Repo state: Phase 9 code is `6332ebd` on `main` (feature commit, pushed); this document and the
-  release notes follow in a docs commit. The GitHub repo description was set to the one-line
-  DawaLens pitch at the same time.
+- Repo state: Phase 9 is `6332ebd` and its docs update `26edbd8` on `main`; `v0.1.1` is published
+  with the hand-built APK. Phase 10 (0.1.2) is the current working tree.
+- The release workflow has never run on GitHub: it is YAML/CLI reviewed only, and the first
+  `v0.1.2` tag is its real test (fresh `tauri android init` + restore + NDK/Temurin 17 on
+  `ubuntu-latest`). If that run fails, the local fallback is the documented §4.5 build.
 - Phase 9 is compile/unit/build verified only: no submission has been exported or uploaded from a
   phone yet, and `create_submission_pr` has not run against a real `dawalens-db` (it needs a
   fine-grained PAT with `contents:write` + `pull_requests:write`). The GitHub Web fallback URL is

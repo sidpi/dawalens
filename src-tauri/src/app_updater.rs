@@ -3,7 +3,7 @@
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use semver::Version;
@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use tauri::{Emitter, Manager};
 use tauri_plugin_store::StoreExt;
 
+use crate::download_guard::{DownloadGuard, ALREADY_RUNNING};
 use crate::AppState;
 
 const STORE_PATH: &str = "settings.json";
@@ -258,22 +259,18 @@ pub async fn download_and_install_app_update(
     release_html_url: &str,
     current_version: &str,
 ) -> Result<InstallTriggerResult, String> {
-    if DOWNLOAD_BUSY
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return Err("An update download is already running.".to_string());
-    }
-    let result = download_inner(
+    // Same single-flight rule as the database downloader: the RAII guard
+    // resets the flag on early `?` returns, errors and panics alike.
+    let _guard = DownloadGuard::try_acquire(&DOWNLOAD_BUSY)
+        .ok_or_else(|| ALREADY_RUNNING.to_string())?;
+    download_inner(
         app,
         download_url,
         expected_sha256_url,
         release_html_url,
         current_version,
     )
-    .await;
-    DOWNLOAD_BUSY.store(false, Ordering::SeqCst);
-    result
+    .await
 }
 
 async fn download_inner(

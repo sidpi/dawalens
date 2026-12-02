@@ -1,0 +1,130 @@
+name: Release APK
+
+# Pushing a version tag builds the aarch64 APK and attaches it, signed with the
+# same debug keystore the local build uses, plus SHA256SUMS.txt, to the release.
+# The in-app updater (Settings -> Updates) then finds the asset by ABI name.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  ANDROID_HOME: /usr/local/lib/android/sdk
+  ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+  ANDROID_NDK_HOME: /usr/local/lib/android/sdk/ndk/28.2.13676358
+  NDK_HOME: /usr/local/lib/android/sdk/ndk/28.2.13676358
+  NDK_VERSION: 28.2.13676358
+  COMPILE_SDK: "37.0"
+
+jobs:
+  android-apk:
+    name: Build aarch64 APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK and build-tools
+        run: |
+          yes | sdkmanager --licenses >/dev/null
+          sdkmanager --install "ndk;$NDK_VERSION" "platforms;android-$COMPILE_SDK" "build-tools;37.0.0"
+
+      - name: Check the tag matches tauri.conf.json
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME#v}"
+          CONF="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          echo "tag=$TAG config=$CONF"
+          if [ "$TAG" != "$CONF" ]; then
+            echo "::error::tag v$TAG does not match tauri.conf.json version $CONF"
+            exit 1
+          fi
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Generate the debug signing key
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.android"
+          keytool -genkeypair -v \
+            -keystore "$HOME/.android/debug.keystore" \
+            -storepass android -keypass android \
+            -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
+      # gen/android is gitignored, so CI starts from a fresh `tauri android init`
+      # and then restores the tracked customisations (CameraX activity, the two
+      # Kotlin plugins, the manifest, the theme, the FileProvider paths and the
+      # release signing config) on top of the generated project.
+      - name: Prepare the Android project
+        run: |
+          set -euo pipefail
+          CUSTOM="$RUNNER_TEMP/android-custom"
+          mkdir -p "$CUSTOM"
+          cp -r src-tauri/gen/android/. "$CUSTOM/"
+          rm -rf src-tauri/gen/android
+          (cd src-tauri && npx tauri android init)
+          cp -r "$CUSTOM/." src-tauri/gen/android/
+          test -f src-tauri/gen/android/app/src/main/java/com/dawalens/stripreader/ApkInstallerPlugin.kt
+          test -f src-tauri/gen/android/app/src/main/java/com/dawalens/stripreader/StripCameraPlugin.kt
+          test -f src-tauri/gen/android/app/src/main/java/com/dawalens/stripreader/CameraCaptureActivity.kt
+          test -f src-tauri/gen/android/app/src/main/res/xml/file_paths.xml
+          grep -q "REQUEST_INSTALL_PACKAGES" src-tauri/gen/android/app/src/main/AndroidManifest.xml
+
+      - name: Build the APK
+        run: |
+          set -euo pipefail
+          cd src-tauri
+          npx tauri android build --apk --target aarch64
+
+      - name: Verify and package the release assets
+        run: |
+          set -euo pipefail
+          APK="src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk"
+          test -f "$APK"
+          BUILD_TOOLS="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          "$BUILD_TOOLS/zipalign" -c -P 16 -v 4 "$APK"
+          "$BUILD_TOOLS/aapt2" dump badging "$APK" | grep -E "^package:"
+          mkdir -p release
+          cp "$APK" release/dawalens-arm64-v8a.apk
+          (cd release && sha256sum dawalens-arm64-v8a.apk > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dawalens-apk
+          path: release/*
+          if-no-files-found: error
+
+      - name: Attach the APK to the GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true

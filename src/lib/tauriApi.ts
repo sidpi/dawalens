@@ -6,6 +6,7 @@ import type {
   AppUpdateProgress,
   AppUpdateStatus,
   CreatedPrResult,
+  DbDownloadState,
   DbManifest,
   DbStats,
   DbUpdateInfo,
@@ -126,6 +127,12 @@ export async function onDbProgress(
     handler(event.payload)
   );
   return unlisten;
+}
+
+/** True while one download owns the lock; carries the last progress snapshot. */
+export async function getDbDownloadState(): Promise<DbDownloadState> {
+  if (!isTauri()) return { in_progress: false, download_id: 0, progress: null };
+  return invoke<DbDownloadState>("get_db_download_state");
 }
 
 /** Compares the `dawalens-db` manifest with the database on this phone. */

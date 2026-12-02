@@ -113,7 +113,19 @@ export type DownloadProgress = {
   stage: string;
   downloaded: number;
   total: number;
+  /** One continuous 0–100 scale across downloading → ready. */
   percent: number;
+  /** Session id; a new id means a new download run. */
+  download_id: number;
+  /** Strictly increasing per `download_id`; drop lower values. */
+  seq: number;
+};
+
+/** `get_db_download_state` — lets a remounted sheet resume the running run. */
+export type DbDownloadState = {
+  in_progress: boolean;
+  download_id: number;
+  progress: DownloadProgress | null;
 };
 
 /** `check_db_update` — compares the `dawalens-db` manifest with this install. */
