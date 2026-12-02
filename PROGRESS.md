@@ -286,6 +286,15 @@ Use the APK flow above for on-device runs. `adb reverse tcp:1420 tcp:1420` is th
   rejected, slot free after drop), `progress_seq_increases_and_percent_never_drops` over all five
   stages, `stage_transitions_emit_even_within_the_throttle_window`,
   `downloading_cannot_reach_the_verifying_band`.
+- **CI verified end to end.** Run `46929158031` on the `v0.1.2` tag finished green in 6m54s on
+  `ubuntu-latest`: fresh `tauri android init` + restore -> APK build -> `zipalign -c -P 16`
+  "Verification successful" -> `package: … versionCode='1002' versionName='0.1.2'` -> assets
+  attached to https://github.com/sidpi/dawalens/releases/tag/v0.1.2
+  (`dawalens-arm64-v8a.apk` 22,457,474 bytes, `SHA256SUMS.txt`, digest
+  `9a52497c91fa7fa66c962efbe3895a571126c13a60307a79cbf896f586e6d860`), and
+  `releases/latest` now returns `v0.1.2`. Fixes found by running it: `android-actions/setup-android@v3`
+  fails on the removed `tools` package, so the workflow drives the preinstalled `sdkmanager` directly
+  and installs `platforms;android-37.0` (the 37 SDK package is named `37.0`).
 
 ## Known open items
 - Camera → scan → result has not been exercised end-to-end on the phone yet (needs a real strip; the free OpenCode fallback is the zero-key path). The new `save_settings` shape means the installed APK must be rebuilt before provider switching works on device.
@@ -296,17 +305,26 @@ Use the APK flow above for on-device runs. `adb reverse tcp:1420 tcp:1420` is th
 - `gen/android` is generated and gitignored: the `localRelease` signing config there is lost if `tauri android init` is re-run.
 - All Android Gradle build-tools present; JDK 25 works, switch to 17 only if Gradle complains.
 - `npm install-scripts` blocks `esbuild` postinstall; builds still work.
-- In-app updates: the app half now has a real target (`v0.1.1` release with
-  `dawalens-arm64-v8a.apk` + `SHA256SUMS.txt`), but the download → checksum → installer hand-off has
-  still not been exercised on a phone. The database half still needs a `db-latest` `manifest.json` +
-  `medicines.db.zst` in `dawalens-db`.
+- In-app updates: the app half has real targets (`v0.1.1` hand-built, `v0.1.2` built by the
+  workflow, both with `.apk` + `SHA256SUMS.txt`), but the download → checksum → installer hand-off
+  has still not been exercised on a phone. The database half still needs a `db-latest`
+  `manifest.json` + `medicines.db.zst` in `dawalens-db`; the concurrent-download fix itself is
+  unit-tested and not yet observed on a device.
 - The app's database now lives only at `app_data_dir/medicines.db` and is downloaded — a fresh
   install has no DB until `ensure_db_installed` finishes, so the first scan needs a network.
-- Repo state: Phase 9 is `6332ebd` and its docs update `26edbd8` on `main`; `v0.1.1` is published
-  with the hand-built APK. Phase 10 (0.1.2) is the current working tree.
-- The release workflow has never run on GitHub: it is YAML/CLI reviewed only, and the first
-  `v0.1.2` tag is its real test (fresh `tauri android init` + restore + NDK/Temurin 17 on
-  `ubuntu-latest`). If that run fails, the local fallback is the documented §4.5 build.
+- Repo state: Phase 10 code is `3ce0844`, the CI fix `9eb9d6f`, tag `v0.1.2` (moved once after the
+  first run failed on `setup-android`). `v0.1.1` was hand-built; `v0.1.2` came from the workflow.
+- Release APKs and future update assets are still signed with the CI-generated **debug** keystore
+  (`~/.android/debug.keystore`, storepass `android`): installable for testing, not for
+  distribution. A real keystore needs repo secrets and a second signing config branch.
+- The workflow depends on the runner image's SDK layout (`/usr/local/lib/android/sdk`, cmdline-tools
+  present) and on `platforms;android-37.0`; if GitHub updates the image, the "Install Android NDK
+  and platform" step is the one to re-check.
+- The phone (`RZCY91DT9QF`) still runs 0.1.0, so Settings → Updates → Check for App Update now has
+  a real newer release (0.1.2) to find; that download → checksum → installer hand-off on the phone
+  is still unverified by hand.
+- `src-tauri/gen/android` stays gitignored; the workflow's backup/restore step is what keeps the
+  tracked customisations working, so re-check it if `tauri android init` changes its output.
 - Phase 9 is compile/unit/build verified only: no submission has been exported or uploaded from a
   phone yet, and `create_submission_pr` has not run against a real `dawalens-db` (it needs a
   fine-grained PAT with `contents:write` + `pull_requests:write`). The GitHub Web fallback URL is
