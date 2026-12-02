@@ -44,6 +44,10 @@ pub struct UserSettings {
     /// "gemini" or "opencode_zen"; controls which provider is tried first.
     pub active_provider: String,
     pub app_repo: String,
+    /// `owner/repo` that receives medicine submissions (dawalens-db).
+    pub db_repo: String,
+    /// Optional fine-grained GitHub PAT; never compiled in, store-only.
+    pub github_pat: Option<String>,
     pub target_lang: String,
     pub font_scale: f64,
 }
@@ -57,7 +61,7 @@ fn setting_string(store: &tauri_plugin_store::Store<tauri::Wry>, key: &str) -> O
 
 /// Stored settings override the environment; the active provider decides which
 /// models are tried first. Matching logic itself is untouched.
-fn router_config(store: &tauri_plugin_store::Store<tauri::Wry>) -> RouterConfig {
+pub(crate) fn router_config(store: &tauri_plugin_store::Store<tauri::Wry>) -> RouterConfig {
     let env_key = |name: &str| {
         std::env::var(name)
             .ok()
@@ -290,6 +294,10 @@ pub fn load_settings(app: AppHandle) -> Result<UserSettings, String> {
         app_repo: app_updater::resolve_app_repo(
             &setting_string(&store, "app_repo").unwrap_or_default(),
         ),
+        db_repo: crate::submissions::resolve_db_repo(
+            &setting_string(&store, "db_repo").unwrap_or_default(),
+        ),
+        github_pat: setting_string(&store, "github_pat"),
         target_lang,
         font_scale,
     })

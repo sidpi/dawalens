@@ -165,6 +165,10 @@ export type UserSettings = {
   active_provider: string;
   /** `owner/repo` used for the app self-updater. */
   app_repo: string;
+  /** `owner/repo` that receives medicine submissions (`dawalens-db`). */
+  db_repo: string;
+  /** Optional fine-grained GitHub PAT; stored on this phone only. */
+  github_pat: string | null;
   target_lang: string;
   font_scale: number;
 };
@@ -177,6 +181,80 @@ export type SaveSettingsInput = {
   opencodeModel: string | null;
   activeProvider: ProviderId;
   targetLang: string;
+};
+
+/** ------------------------------------------------- medicine submissions */
+
+/** Editable form state for a missing/misread strip (`SubmissionDraft`). */
+export type SubmissionDraft = {
+  brand_name: string;
+  raw_composition: string;
+  /** Empty means "derive from the printed text". */
+  release_type: string;
+  dosage_form: string;
+  manufacturer: string | null;
+  pack_size: string | null;
+  price_inr: number | null;
+  plain_category: string;
+  common_use_en: string;
+  source_note: string;
+  original_extraction: unknown | null;
+  submitted_at: string | null;
+  /** True when the command filled the form from a fresh photo read. */
+  vision_assisted: boolean;
+};
+
+/** One row as it lands in `dawalens-db/data/submissions/<slug>.json`. */
+export type MedicineSubmission = {
+  schema_version: number;
+  brand_name: string;
+  raw_composition: string;
+  canonical_salt_key: string;
+  release_type: string;
+  dosage_form: string;
+  manufacturer?: string;
+  pack_size?: string;
+  price_inr?: number;
+  plain_category: string;
+  common_use_en: string;
+  source_note: string;
+  original_extraction?: unknown;
+  submitted_at: string;
+};
+
+export type SubmissionArtifacts = {
+  submission: MedicineSubmission;
+  filename: string;
+  repo_path: string;
+  json_content: string;
+  header_row: string;
+  csv_row: string;
+  text_summary: string;
+  github_new_file_url: string;
+  /** False when the JSON was too large to embed in the URL. */
+  github_url_embedded: boolean;
+};
+
+export type ExportedSubmission = {
+  file_path: string;
+  filename: string;
+  json_content: string;
+  csv_row: string;
+  text_summary: string;
+  github_new_file_url: string;
+};
+
+export type CreatedPrResult = {
+  pr_url: string;
+  pr_number: number;
+  branch_name: string;
+  file_path: string;
+};
+
+export type SubmissionSettings = {
+  db_repo: string;
+  github_pat: string | null;
+  saved_count: number;
 };
 
 /** Error classes the pipeline can report, matched from `DawaError` Display text. */

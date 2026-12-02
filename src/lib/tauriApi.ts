@@ -5,16 +5,22 @@ import { listen } from "@tauri-apps/api/event";
 import type {
   AppUpdateProgress,
   AppUpdateStatus,
+  CreatedPrResult,
   DbManifest,
   DbStats,
   DbUpdateInfo,
   DbUpdateStatus,
   DownloadProgress,
+  ExportedSubmission,
   InstallTriggerResult,
   MedicineSummary,
   SaveSettingsInput,
   ScanErrorKind,
   ScanResult,
+  StripExtraction,
+  SubmissionArtifacts,
+  SubmissionDraft,
+  SubmissionSettings,
   UserSettings,
 } from "../types/ipc";
 
@@ -42,6 +48,8 @@ export const DEFAULT_SETTINGS: UserSettings = {
   opencode_model: null,
   active_provider: "gemini",
   app_repo: "",
+  db_repo: "",
+  github_pat: null,
   target_lang: "hi",
   font_scale: 1,
 };
@@ -175,6 +183,72 @@ export async function getAppRepo(): Promise<string> {
 export async function setAppRepo(repo: string): Promise<string> {
   if (!isTauri()) return repo;
   return invoke<string>("set_app_repo", { repo });
+}
+
+/* ------------------------------------------------- medicine submissions */
+
+/** Pre-fills the submission form from the last scan (no network) or, with
+ * photos and no extraction, runs a light transcription pass. */
+export async function draftSubmissionFromScan(
+  imagesBase64: string[],
+  lastExtraction: StripExtraction | null
+): Promise<SubmissionDraft> {
+  if (!isTauri()) throw new Error("Submissions need the phone app.");
+  return invoke<SubmissionDraft>("draft_submission_from_scan", {
+    imagesBase64,
+    lastExtraction,
+  });
+}
+
+/** Builds the JSON/CSV/text artifacts without writing anything. */
+export async function previewSubmissionArtifacts(
+  draft: SubmissionDraft
+): Promise<SubmissionArtifacts> {
+  return invoke<SubmissionArtifacts>("preview_submission_artifacts", { draft });
+}
+
+/** Writes the JSON/TXT/CSV file (and the strip photo) to app storage. */
+export async function exportSubmissionFiles(
+  draft: SubmissionDraft,
+  format: "json" | "txt" | "csv",
+  includePhotoBase64: string | null
+): Promise<ExportedSubmission> {
+  return invoke<ExportedSubmission>("export_submission_files", {
+    draft,
+    format,
+    includePhotoBase64,
+  });
+}
+
+/** One-tap pull request; needs a fine-grained PAT in Settings. */
+export async function createSubmissionPr(draft: SubmissionDraft): Promise<CreatedPrResult> {
+  return invoke<CreatedPrResult>("create_submission_pr", { draft });
+}
+
+export async function countSavedSubmissions(): Promise<number> {
+  if (!isTauri()) return 0;
+  try {
+    return await invoke<number>("count_saved_submissions");
+  } catch {
+    return 0;
+  }
+}
+
+export async function getSubmissionSettings(): Promise<SubmissionSettings> {
+  if (!isTauri()) return { db_repo: "", github_pat: null, saved_count: 0 };
+  return invoke<SubmissionSettings>("get_submission_settings");
+}
+
+export async function setSubmissionSettings(
+  dbRepo: string,
+  githubPat: string | null
+): Promise<SubmissionSettings> {
+  return invoke<SubmissionSettings>("set_submission_settings", { dbRepo, githubPat });
+}
+
+/** Opens a web page in the phone's browser (never inside the app webview). */
+export async function openExternalUrl(url: string): Promise<void> {
+  await invoke("open_external_url", { url });
 }
 
 export async function loadSettings(): Promise<UserSettings> {

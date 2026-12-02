@@ -3,6 +3,7 @@ mod camera;
 mod commands;
 mod db_bootstrap;
 mod db_updater;
+mod submissions;
 
 use std::sync::Mutex;
 
@@ -23,6 +24,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(tauri_plugin_haptics::init())
+        .plugin(tauri_plugin_opener::init())
         .plugin(camera::init())
         .plugin(tauri_plugin_apk_installer::init())
         .setup(|app| {
@@ -63,6 +65,14 @@ pub fn run() {
             commands::get_app_version,
             commands::get_app_repo,
             commands::set_app_repo,
+            submissions::draft_submission_from_scan,
+            submissions::preview_submission_artifacts,
+            submissions::export_submission_files,
+            submissions::create_submission_pr,
+            submissions::count_saved_submissions,
+            submissions::get_submission_settings,
+            submissions::set_submission_settings,
+            submissions::open_external_url,
             camera::capture_photo
         ])
         .run(tauri::generate_context!())

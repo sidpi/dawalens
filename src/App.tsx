@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { SubmitMedicineSheet } from "./components/SubmitMedicineSheet";
 import {
   GEMINI_MODEL_PRESETS,
   OPENCODE_DEFAULT_BASE_URL,
@@ -20,6 +21,7 @@ import {
   setAppRepo,
   getDbManifestUrl,
   getDbStats,
+  getSubmissionSettings,
   haptic,
   isTauri,
   loadSettings,
@@ -28,6 +30,7 @@ import {
   saveSettings,
   searchMedicine,
   setDbManifestUrl,
+  setSubmissionSettings,
 } from "./lib/tauriApi";
 import type {
   AppUpdateProgress,
@@ -41,6 +44,7 @@ import type {
   ProviderId,
   ScanErrorKind,
   ScanResult,
+  StripExtraction,
   UserSettings,
 } from "./types/ipc";
 
@@ -74,7 +78,7 @@ type Screen = "home" | "scanning" | "result" | "gate" | "search" | "settings";
 
 type Gate =
   | { kind: "flip"; prompt: string; candidates: Medicine[]; photo: string } // photo is a full data URL
-  | { kind: "retake"; tip: string }
+  | { kind: "retake"; tip: string; photo: string }
   | {
       kind: "not_in_database";
       brand: string | null;
@@ -166,10 +170,17 @@ export default function App() {
   const [gate, setGate] = useState<Gate | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [progress, setProgress] = useState("");
+  /** Photo + extraction handed to the submission sheet, or null when closed. */
+  const [submitFor, setSubmitFor] = useState<{
+    photo: string;
+    extraction: StripExtraction | null;
+  } | null>(null);
 
   const galleryInput = useRef<HTMLInputElement>(null);
   /** First photo kept so a back-side shot can be merged into one analysis. */
   const firstPhoto = useRef<string | null>(null);
+  /** Last photographed side, so a correction can be submitted from the result. */
+  const lastPhoto = useRef<string>("");
   const cancelled = useRef(false);
 
   useEffect(() => {
@@ -204,6 +215,7 @@ export default function App() {
       cancelled.current = false;
       setGate(null);
       setResult(null);
+      lastPhoto.current = images[0] ? `data:${mime};base64,${images[0]}` : "";
       setScreen("scanning");
       setProgress("Reading medicine strip…");
       try {
@@ -236,7 +248,11 @@ export default function App() {
           setScreen("gate");
           void haptic("warning");
         } else {
-          setGate({ kind: "retake", tip: scanResult.status.RetakeRequired.tip });
+          setGate({
+            kind: "retake",
+            tip: scanResult.status.RetakeRequired.tip,
+            photo: images[0] ? `data:${mime};base64,${images[0]}` : "",
+          });
           setScreen("gate");
           void haptic("warning");
         }
@@ -335,6 +351,12 @@ export default function App() {
           targetLang={settings.target_lang}
           onScanAnother={() => setScreen("home")}
           onHome={() => setScreen("home")}
+          onSubmitCorrection={() =>
+            setSubmitFor({
+              photo: lastPhoto.current,
+              extraction: result.extracted ?? null,
+            })
+          }
         />
       )}
 
@@ -352,6 +374,12 @@ export default function App() {
           onOpenSettings={() => setScreen("settings")}
           onRetry={() => void openShutter()}
           onHome={() => setScreen("home")}
+          onSubmit={() =>
+            setSubmitFor({
+              photo: "photo" in gate ? gate.photo : lastPhoto.current,
+              extraction: lastDebug?.extracted ?? null,
+            })
+          }
         />
       )}
 
@@ -371,6 +399,15 @@ export default function App() {
           }}
           onDbUpdated={setStats}
           onOfflineSearch={() => setScreen("search")}
+        />
+      )}
+
+      {submitFor && (
+        <SubmitMedicineSheet
+          photo={submitFor.photo}
+          extraction={submitFor.extraction}
+          onClose={() => setSubmitFor(null)}
+          onToast={setToast}
         />
       )}
 
@@ -470,11 +507,13 @@ function ResultScreen({
   targetLang,
   onScanAnother,
   onHome,
+  onSubmitCorrection,
 }: {
   result: ScanResult;
   targetLang: string;
   onScanAnother: () => void;
   onHome: () => void;
+  onSubmitCorrection: () => void;
 }) {
   const [listenNote, setListenNote] = useState<string | null>(null);
 
@@ -568,6 +607,10 @@ function ResultScreen({
 
       <p className="safety">{SAFETY_LINE}</p>
 
+      <button className="link subtle" onClick={onSubmitCorrection}>
+        Wrong medicine? Submit correction
+      </button>
+
       <div className="sticky-action">
         <button className="primary" onClick={onScanAnother}>
           Scan Another Strip
@@ -590,6 +633,7 @@ function GateScreen({
   onOpenSettings,
   onRetry,
   onHome,
+  onSubmit,
 }: {
   gate: Gate;
   onRetake: () => void;
@@ -598,6 +642,7 @@ function GateScreen({
   onOpenSettings: () => void;
   onRetry: () => void;
   onHome: () => void;
+  onSubmit: () => void;
 }) {
   if (gate.kind === "flip") {
     const names = gate.candidates.map((candidate) => candidate.brand_name);
@@ -617,6 +662,9 @@ function GateScreen({
         <div className="sticky-action">
           <button className="primary" onClick={onFlip}>
             Take Back-Side Photo
+          </button>
+          <button className="secondary" onClick={onSubmit}>
+            Submit this strip as missing
           </button>
           <button className="link" onClick={onHome}>
             Cancel
@@ -645,6 +693,9 @@ function GateScreen({
           <button className="primary" onClick={onFlip}>
             Snap Reverse Foil Side
           </button>
+          <button className="secondary" onClick={onSubmit}>
+            Submit Missing Medicine
+          </button>
           <button className="link" onClick={onOfflineSearch}>
             Offline Search
           </button>
@@ -671,6 +722,9 @@ function GateScreen({
         <div className="sticky-action">
           <button className="primary" onClick={onRetake}>
             Retake Photo
+          </button>
+          <button className="secondary" onClick={onSubmit}>
+            Not in database? Submit this strip
           </button>
           <button className="link" onClick={onHome}>
             Cancel
@@ -857,6 +911,11 @@ function SettingsSheet({
   const [appProgress, setAppProgress] = useState<AppUpdateProgress | null>(null);
   const [appBusy, setAppBusy] = useState(false);
   const [install, setInstall] = useState<InstallTriggerResult | null>(null);
+  const [dbRepo, setDbRepo] = useState("");
+  const [pat, setPat] = useState("");
+  const [patReveal, setPatReveal] = useState(false);
+  const [savedCount, setSavedCount] = useState(0);
+  const [submissionNote, setSubmissionNote] = useState<string | null>(null);
 
   useEffect(() => {
     void getDbManifestUrl().then((url) => {
@@ -868,6 +927,13 @@ function SettingsSheet({
       setRepoEdit(value);
     });
     void getAppVersion().then(setAppVersion);
+    void getSubmissionSettings()
+      .then((next) => {
+        setDbRepo(next.db_repo);
+        setPat(next.github_pat ?? "");
+        setSavedCount(next.saved_count);
+      })
+      .catch(() => undefined);
   }, []);
 
   useEffect(() => {
@@ -976,6 +1042,20 @@ function SettingsSheet({
       setError(errorText(cause));
     } finally {
       setDbBusy(false);
+    }
+  };
+
+  const saveSubmissionSettings = async () => {
+    setError(null);
+    setSubmissionNote(null);
+    try {
+      const next = await setSubmissionSettings(dbRepo, pat.trim() || null);
+      setDbRepo(next.db_repo);
+      setPat(next.github_pat ?? "");
+      setSavedCount(next.saved_count);
+      setSubmissionNote("Submission settings saved");
+    } catch (cause) {
+      setError(errorText(cause));
     }
   };
 
@@ -1289,6 +1369,48 @@ function SettingsSheet({
               Reset to Defaults
             </button>
           </div>
+        </details>
+
+        <details className="card advanced">
+          <summary>Advanced: medicine submissions</summary>
+          <p className="hint">
+            Missing or misread strips can be sent to the database repo as a JSON file.
+          </p>
+          <p className="label">Submissions repo (owner/repo)</p>
+          <input
+            className="input"
+            value={dbRepo}
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="owner/dawalens-db"
+            onChange={(event) => setDbRepo(event.target.value)}
+          />
+          <div className="row">
+            <p className="label">GitHub Fine-Grained Token (Optional, for 1-Tap PRs)</p>
+            <button className="icon tiny" onClick={() => setPatReveal(!patReveal)}>
+              {patReveal ? "Hide" : "Show"}
+            </button>
+          </div>
+          <input
+            className="input"
+            type={patReveal ? "text" : "password"}
+            value={pat}
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="github_pat_…"
+            onChange={(event) => setPat(event.target.value)}
+          />
+          <p className="hint">
+            Needs contents:write and pull_requests:write on this repo only. Leave blank to use
+            Manual Export or GitHub Web PR instead.
+          </p>
+          <p className="hint">
+            Saved local submissions: {savedCount} file{savedCount === 1 ? "" : "s"}
+          </p>
+          {submissionNote && <p className="hint ok-text">{submissionNote}</p>}
+          <button className="secondary" onClick={saveSubmissionSettings}>
+            Save Submission Settings
+          </button>
         </details>
 
         <details className="card advanced">

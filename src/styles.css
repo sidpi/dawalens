@@ -128,6 +128,17 @@ button.link {
   border: 2px dashed var(--line);
 }
 
+/* A correction link must never compete with the verified result. */
+button.link.subtle {
+  min-height: 40px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--muted);
+  border: none;
+  text-decoration: underline;
+  padding: 4px;
+}
+
 button.icon {
   width: auto;
   min-height: 48px;
@@ -653,6 +664,12 @@ button.listen {
   font-size: 16px;
   white-space: pre-wrap;
   color: var(--muted);
+}
+
+pre.preview {
+  max-height: 260px;
+  font-size: 13px;
+  background: #f7f4ea;
 }
 
 .toast {

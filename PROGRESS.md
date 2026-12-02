@@ -198,6 +198,55 @@ Use the APK flow above for on-device runs. `adb reverse tcp:1420 tcp:1420` is th
   `~/.android/debug.keystore` had to be regenerated because `validateSigningUniversalRelease` failed
   without it. Kotlin `Invoke` has no `getString` in Tauri v2 — `parseArgs` is the API.
 
+## Phase 9: missing/misread strip submissions
+- **No random medicine.** The resolver's guards were re-read, not relaxed: the hard floor is still
+  `score >= 0.65`, short brand cores still need exact/prefix/near aliases, and a candidate with
+  **zero** active-ingredient overlap is dropped before scoring. The fallback to a strict
+  salt+release join can only return a composition match, otherwise `NotInDatabase`.
+- `core_matcher::submission` (new) is pure and deterministic: `MedicineSubmission` (`schema_version`
+  1), `SubmissionDraft`, `build_submission_artifacts` → `{filename, repo_path, json_content,
+  header_row, csv_row, text_summary, github_new_file_url, github_url_embedded}`. The salt key comes
+  from `normalizer::canonical_salt`, the release from `release_type` unless the form overrides it,
+  optional text is trimmed/omitted, CSV fields quote commas/quotes/newlines, RFC3339 timestamps are
+  computed without a date crate, and the GitHub URL percent-encodes the body and drops the
+  `value=` parameter above 7000 characters.
+- `src-tauri/src/submissions.rs` (new): `draft_submission_from_scan` (reuses the last
+  `StripExtraction`, or runs the configured vision provider over the photo for visible text only),
+  `preview_submission_artifacts`, `export_submission_files` (JSON/TXT/CSV under
+  `app_data/submissions/`, optional local JPEG of the strip), `create_submission_pr` (default branch
+  → base sha → branch `submission/<slug>` → `PUT contents/data/submissions/<slug>.json` → PR, with
+  `Accept: application/vnd.github+json`, `X-GitHub-Api-Version: 2022-11-28`,
+  `User-Agent: DawaLens-Mobile/1.0`), `open_external_url`, and submission settings/saved-count.
+- Token safety: no PAT anywhere in the tree; it is read/written only through `tauri-plugin-store`
+  (`github_pat`, `db_repo`). `create_submission_pr` returns the typed
+  "No GitHub token configured — use Export File or Open in GitHub Browser instead" error and a unit
+  test asserts it never panics.
+- `tauri-plugin-opener` added (cached crate, rustls only) purely so a Rust command opens the GitHub
+  Web URL in the phone's browser; `reqwest` stays on `rustls-tls`, `cargo tree -p dawalens | grep -i
+  openssl` is still empty.
+- UI: `src/components/SubmitMedicineSheet.tsx` (photo thumbnail, editable brand/salt, release and
+  category selectors, plain-language use, collapsible manufacturer/pack/price, debounced JSON|CSV
+  preview, saved-file card, PR card) plus entry points on `NotInDatabase` ("Submit Missing
+  Medicine"), `RetakeRequired` ("Not in database? Submit this strip"), `FlipStripRequired` ("Submit
+  this strip as missing") and the muted "Wrong medicine? Submit correction" footer on Verified.
+  Settings → **Advanced: medicine submissions** holds the repo, the masked PAT with Show/Hide and
+  the saved-file counter.
+- Tests added: `test_submission_generates_valid_json_and_csv`, `test_github_new_file_url_encoding`,
+  `oversized_payload_drops_the_embedded_value`, `missing_brand_or_salt_is_a_clean_error`,
+  `release_marker_is_derived_when_not_selected`, `timestamps_are_rfc3339_utc`,
+  `test_pr_requires_token_clean_error`, `repo_placeholders_and_junk_fall_back_to_the_default`.
+  `test_unlisted_sumo_never_matches_amoxil` still passes unchanged.
+- Verified: `cargo check --workspace`, `cargo test --workspace` (38 + 7 + 13 + 13 + 5 + … passed,
+  including the new submission tests and the unchanged `test_unlisted_sumo_never_matches_amoxil`),
+  `npx tsc --noEmit`, `npm run build`, empty `cargo tree -p dawalens | grep -i openssl`, and a
+  full `npx tauri android build --apk --target aarch64` (22.4 MB universal APK, `zipalign -c -P 16`
+  "Verification successful") — so `tauri-plugin-opener` cross-compiles for Android.
+- Release: app version bumped to **0.1.1** (`tauri.conf.json`, `src-tauri/Cargo.toml`,
+  `package.json`), and the APK from this tree is published as the `v0.1.1` GitHub release asset
+  `dawalens-arm64-v8a.apk` with `SHA256SUMS.txt`, so **Settings → Updates → Check for App Update**
+  now finds a real ABI-matched asset from an installed 0.1.0 build.
+- Docs: README §1.1 rows and a new §4.3.2.
+
 ## Known open items
 - Camera → scan → result has not been exercised end-to-end on the phone yet (needs a real strip; the free OpenCode fallback is the zero-key path). The new `save_settings` shape means the installed APK must be rebuilt before provider switching works on device.
 - In-app camera verified on the phone (`RZCY91DT9QF`, 1080×2340): the activity launches from `capture_photo`, CameraX opens a live capture session (`CameraCaptureSession.onReady OPENED`), the torch pill is shown (flash unit detected) and the uiautomator bounds confirm nothing is clipped — `Close` 131–267, `Torch off` 131–267 (right edge 1038 of 1080), hint 1961–2066, `Take photo` 2066–2270 (204 px = 78 dp) with the gesture bar below it. Still to confirm by hand: torch beam, capture → scan → flip flow with a real strip.
@@ -207,11 +256,19 @@ Use the APK flow above for on-device runs. `adb reverse tcp:1420 tcp:1420` is th
 - `gen/android` is generated and gitignored: the `localRelease` signing config there is lost if `tauri android init` is re-run.
 - All Android Gradle build-tools present; JDK 25 works, switch to 17 only if Gradle complains.
 - `npm install-scripts` blocks `esbuild` postinstall; builds still work.
-- In-app updates are unverified against real releases: `dawalens-db` needs a `db-latest`
-  `manifest.json` + `medicines.db.zst`, and the app repo needs a release with an `.apk` asset (and
-  optionally `SHA256SUMS.txt`). Both check/download paths are compile-, unit- and APK-verified only.
+- In-app updates: the app half now has a real target (`v0.1.1` release with
+  `dawalens-arm64-v8a.apk` + `SHA256SUMS.txt`), but the download → checksum → installer hand-off has
+  still not been exercised on a phone. The database half still needs a `db-latest` `manifest.json` +
+  `medicines.db.zst` in `dawalens-db`.
 - The app's database now lives only at `app_data_dir/medicines.db` and is downloaded — a fresh
   install has no DB until `ensure_db_installed` finishes, so the first scan needs a network.
-- Repo state: everything through Phase 8 is committed and pushed (`84deb2a` on `main`); the
-  working tree is clean apart from this document and `README.md`.
+- Repo state: `181156f` is the last commit on `main`; the Phase 9 submission work is in the working
+  tree and not yet committed.
+- Phase 9 is compile/unit/build verified only: no submission has been exported or uploaded from a
+  phone yet, and `create_submission_pr` has not run against a real `dawalens-db` (it needs a
+  fine-grained PAT with `contents:write` + `pull_requests:write`). The GitHub Web fallback URL is
+  built and URL-tested but was not opened on a device.
+- `sidpi/dawalens-db` must accept `data/submissions/*.json` and `data/custom_overrides.csv` rows for
+  the PR path to merge; the CSV header follows `CSV_COLUMNS` in `core-matcher/src/submission.rs` and
+  should be reconciled with the repo's real file if it has one.
 - Standing rule: keep `README.md` (§1.1 structure) and this file current with every phase.

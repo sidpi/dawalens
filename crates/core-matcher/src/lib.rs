@@ -5,6 +5,7 @@ pub mod normalizer;
 pub mod pipeline;
 pub mod providers;
 pub mod resolver;
+pub mod submission;
 
 pub use models::{
     GenericMatch, Medicine, ResolutionStatus, ScanResult, ScoreDebug, StripExtraction,
@@ -38,6 +39,8 @@ pub enum DawaError {
     AuthFailed(String),
     #[error("all providers exhausted: {0}")]
     ProviderExhausted(String),
+    #[error("invalid submission: {0}")]
+    InvalidSubmission(String),
 }
 
 /// Public error name for the mobile-facing pipeline.
