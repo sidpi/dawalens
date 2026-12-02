@@ -27,6 +27,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Tags and history are needed to compose the release notes.
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
@@ -126,10 +129,53 @@ jobs:
           path: release/*
           if-no-files-found: error
 
-      - name: Attach the APK to the GitHub release
+      # release-notes/v<tag>.md holds the hand-written notes (like the 0.1.1
+      # release). When a tag has no file, fall back to the commits since the
+      # previous tag so the release is never left with an empty body.
+      - name: Compose the release notes
+        id: notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/release-notes.md"
+          PREV="$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)"
+          NOTES="release-notes/${GITHUB_REF_NAME}.md"
+          if [ -f "$NOTES" ]; then
+            echo "release notes: $NOTES"
+            cp "$NOTES" "$OUT"
+          else
+            echo "release notes: generated from git log (no $NOTES)"
+            {
+              echo "## DawaLens ${GITHUB_REF_NAME#v} (Android, arm64-v8a)"
+              echo
+              echo "### Changes in this release"
+              echo
+              if [ -n "$PREV" ]; then
+                git log --no-merges --pretty=tformat:'- %s (`%h`)' "${PREV}..${GITHUB_REF_NAME}"
+              else
+                git log --no-merges -n 20 --pretty=tformat:'- %s (`%h`)'
+              fi
+              echo
+              echo "### Install"
+              echo
+              echo "Download \`dawalens-arm64-v8a.apk\` below (64-bit ARM phones) and install it over"
+              echo "the current version. The APK is signed with the project's debug keystore, so it"
+              echo "is for testing, not distribution."
+              echo
+            } > "$OUT"
+          fi
+          printf '\n' >> "$OUT"
+          if [ -n "$PREV" ]; then
+            printf '**Full Changelog**: %s/%s/compare/%s...%s\n' \
+              "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$PREV" "$GITHUB_REF_NAME" >> "$OUT"
+          fi
+          echo "body_path=$OUT" >> "$GITHUB_OUTPUT"
+          cat "$OUT"
+
+      - name: Attach the APK and release notes to the GitHub release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: release/*
-          generate_release_notes: true
+          body_path: ${{ steps.notes.outputs.body_path }}
           fail_on_unmatched_files: true
