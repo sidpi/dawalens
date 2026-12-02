@@ -303,7 +303,7 @@ a workflow artifact). It:
 
 So a release needs two things: the version bumped in `tauri.conf.json` (the tag must match it),
 and a `release-notes/v<version>.md` describing the change in plain language. Tag the commit that
-matches both: `git tag v0.1.2 && git push origin v0.1.2`. The notes file can be fixed after the
+matches both: `git tag v0.2.0 && git push origin v0.2.0`. The notes file can be fixed after the
 run with `gh release edit v0.1.2 --notes-file release-notes/v0.1.2.md`.
 
 ---

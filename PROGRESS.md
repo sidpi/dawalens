@@ -370,6 +370,8 @@ Roadmap heading was "Phase 6"; the repo's numbering had already reached 11.
   Metformin vs Telmisartan → `ConflictingPhotos`, selective accuracy + 100% negative
   abstention math, JSON shape, stress generator determinism. `cargo check --workspace`,
   `npx tsc --noEmit`, `npm run build`, empty `cargo tree -p dawalens | grep -i openssl`.
+- **Release:** version bumped to **0.2.0** (`tauri.conf.json`, `src-tauri/Cargo.toml`,
+  `package.json`) with `release-notes/v0.2.0.md`; the `v0.2.0` tag runs the release workflow.
 - **Not verified by hand:** the Kotlin `prefer_torch` extra and the new screen were never run
   on the phone (no APK was rebuilt in this phase); thresholds are calibrated only against
   synthetic images, not real captures.
