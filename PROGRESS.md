@@ -296,7 +296,33 @@ Use the APK flow above for on-device runs. `adb reverse tcp:1420 tcp:1420` is th
   fails on the removed `tools` package, so the workflow drives the preinstalled `sdkmanager` directly
   and installs `platforms;android-37.0` (the 37 SDK package is named `37.0`).
 
+## Phase 11: hand-written release notes (`aa7bd52`)
+- Problem: the `v0.1.2` release body was only GitHub's generated `**Full Changelog**` line,
+  because `generate_release_notes` lists pull requests and this repo commits straight to `main`.
+  The hand-written 0.1.1 body was the format wanted.
+- `release-notes/v<version>.md` (new directory) now holds the notes per release; the v0.1.2 file
+  documents the single-flight DB download fix, the monotonic progress bar, the "No database
+  installed yet" card and the CI-built APK.
+- `.github/workflows/release.yml`: checkout uses `fetch-depth: 0` (tags and history), a
+  **Compose the release notes** step copies `release-notes/$GITHUB_REF_NAME.md` to
+  `$RUNNER_TEMP/release-notes.md`, or — when the tag has no file — writes a header plus
+  `git log` of the commits since the previous tag, then appends the `Full Changelog` compare
+  link (`git describe --tags --abbrev=0 "<tag>^"`), and exposes it as `body_path`.
+  `softprops/action-gh-release` now uses `body_path` instead of `generate_release_notes`.
+- Verified locally: the workflow still parses as YAML and the compose script, run against the
+  real repo with `v0.1.2`, resolved `PREV=v0.1.1` and produced the curated body plus
+  `.../compare/v0.1.1...v0.1.2`.
+- Existing release fixed in place: `gh release edit v0.1.2 --notes-file` replaced the bare
+  changelog line with the curated notes (same body the next tag will publish).
+- README §1.1 (new `release-notes/` row, workflow row) and §4.6 (step 5 + "two things per
+  release") updated.
+- Not yet exercised: the notes step inside Actions itself (no tag pushed since the change); the
+  next `v*` tag is the first real run.
+
 ## Known open items
+- Each release now needs `release-notes/v<version>.md`; without it the body is a plain commit
+  list, so a missing file is a release-quality bug rather than a failure. Notes can be corrected
+  after the run with `gh release edit <tag> --notes-file release-notes/<tag>.md`.
 - Camera → scan → result has not been exercised end-to-end on the phone yet (needs a real strip; the free OpenCode fallback is the zero-key path). The new `save_settings` shape means the installed APK must be rebuilt before provider switching works on device.
 - In-app camera verified on the phone (`RZCY91DT9QF`, 1080×2340): the activity launches from `capture_photo`, CameraX opens a live capture session (`CameraCaptureSession.onReady OPENED`), the torch pill is shown (flash unit detected) and the uiautomator bounds confirm nothing is clipped — `Close` 131–267, `Torch off` 131–267 (right edge 1038 of 1080), hint 1961–2066, `Take photo` 2066–2270 (204 px = 78 dp) with the gesture bar below it. Still to confirm by hand: torch beam, capture → scan → flip flow with a real strip.
 - `CameraCaptureActivity` is deliberately not exported; launching it with `adb shell am start` therefore fails — drive capture through the app's button.
@@ -313,7 +339,8 @@ Use the APK flow above for on-device runs. `adb reverse tcp:1420 tcp:1420` is th
 - The app's database now lives only at `app_data_dir/medicines.db` and is downloaded — a fresh
   install has no DB until `ensure_db_installed` finishes, so the first scan needs a network.
 - Repo state: Phase 10 code is `3ce0844`, the CI fix `9eb9d6f`, tag `v0.1.2` (moved once after the
-  first run failed on `setup-android`). `v0.1.1` was hand-built; `v0.1.2` came from the workflow.
+  first run failed on `setup-android`); release notes are `aa7bd52`. `v0.1.1` was hand-built;
+  `v0.1.2` came from the workflow (its release body was replaced by hand afterwards).
 - Release APKs and future update assets are still signed with the CI-generated **debug** keystore
   (`~/.android/debug.keystore`, storepass `android`): installable for testing, not for
   distribution. A real keystore needs repo secrets and a second signing config branch.
