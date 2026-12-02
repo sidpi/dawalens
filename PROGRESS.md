@@ -242,9 +242,13 @@ Use the APK flow above for on-device runs. `adb reverse tcp:1420 tcp:1420` is th
   full `npx tauri android build --apk --target aarch64` (22.4 MB universal APK, `zipalign -c -P 16`
   "Verification successful") — so `tauri-plugin-opener` cross-compiles for Android.
 - Release: app version bumped to **0.1.1** (`tauri.conf.json`, `src-tauri/Cargo.toml`,
-  `package.json`), and the APK from this tree is published as the `v0.1.1` GitHub release asset
-  `dawalens-arm64-v8a.apk` with `SHA256SUMS.txt`, so **Settings → Updates → Check for App Update**
-  now finds a real ABI-matched asset from an installed 0.1.0 build.
+  `package.json`; APK `versionName=0.1.1`, `versionCode=1001`), and the APK from this tree is
+  published as https://github.com/sidpi/dawalens/releases/tag/v0.1.1 with
+  `dawalens-arm64-v8a.apk` (22.4 MB) and `SHA256SUMS.txt`
+  (`1e352d29c3fb724c75936746e5f6c325e46fb8df259e09e4c55b5b5ff45ebc51`).
+  `https://api.github.com/repos/sidpi/dawalens/releases/latest` now returns `v0.1.1` with both
+  assets, so **Settings → Updates → Check for App Update** finds an ABI-matched asset from an
+  installed 0.1.0 build.
 - Docs: README §1.1 rows and a new §4.3.2.
 
 ## Known open items
@@ -262,8 +266,9 @@ Use the APK flow above for on-device runs. `adb reverse tcp:1420 tcp:1420` is th
   `medicines.db.zst` in `dawalens-db`.
 - The app's database now lives only at `app_data_dir/medicines.db` and is downloaded — a fresh
   install has no DB until `ensure_db_installed` finishes, so the first scan needs a network.
-- Repo state: `181156f` is the last commit on `main`; the Phase 9 submission work is in the working
-  tree and not yet committed.
+- Repo state: Phase 9 code is `6332ebd` on `main` (feature commit, pushed); this document and the
+  release notes follow in a docs commit. The GitHub repo description was set to the one-line
+  DawaLens pitch at the same time.
 - Phase 9 is compile/unit/build verified only: no submission has been exported or uploaded from a
   phone yet, and `create_submission_pr` has not run against a real `dawalens-db` (it needs a
   fine-grained PAT with `contents:write` + `pull_requests:write`). The GitHub Web fallback URL is
